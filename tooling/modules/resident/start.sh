@@ -42,4 +42,13 @@ S=$(ls -td "$H"/logs/*/ 2>/dev/null | head -n 1)
 if pidof AppHomeScreen >/dev/null 2>&1 && grep -q "runner started" "${S}session.log" 2>/dev/null; then
   echo 0 > "$D/bootcount.tmp" && mv -f "$D/bootcount.tmp" "$D/bootcount"; sync; log "healthy: boot counter reset"
 else log "NOT healthy at 120 s (AppHomeScreen=$(pidof AppHomeScreen) session=${S:-none}): boot counter kept at $(cat "$D/bootcount" 2>/dev/null)"; fi
-while :; do sleep 3600; done
+# stay alive (systemd stops the unit's processes when this exits) and keep the RAM logs bounded: the turn-by-turn frame
+# log (CANTX_*.log + its .out) grows a few MB per hour of guidance; any session log file above 4 MB keeps its newest 1 MB.
+while :; do
+  sleep 60
+  for f in "$H"/logs/*/*.log "$H"/logs/*/*.log.out; do
+    [ -f "$f" ] || continue; sz=$(wc -c < "$f" 2>/dev/null); [ "${sz:-0}" -gt 4194304 ] || continue
+    { echo "### trimmed by resident start.sh at $(date '+%H:%M:%S' 2>/dev/null): kept the newest 1 MB of $sz bytes"; tail -c 1048576 "$f"; } > "$f.new" 2>/dev/null \
+      && cat "$f.new" > "$f"; rm -f "$f.new"; log "trimmed $f ($sz bytes -> 1 MB)"
+  done
+done

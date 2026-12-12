@@ -27,7 +27,12 @@ note(){ echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) [$(basename "$0")] $*" >>
 stage(){
   # CAN transmit logs every frame to the stick (dev/AGENTS.md): no new transmit once it has been pulled; the stop / clear
   # taps (52, 54, 57) still run
-  case "$(basename "$0")" in 52-*|54-*|57-*) ;; *) [ -f /tmp/.ndg_nousb ] && { echo "REFUSED: the stick has been removed - CAN transmit needs it for its frame log"; exit 5; };; esac
+  # Exception (owner's choice, resident mode): the AA follower (follow.sh = CANService nav-follow, all its interlocks
+  # unchanged) may run in a RESIDENT session with no stick. Its frame log then lives in RAM (/tmp/.ndg_home/logs/<ts>/,
+  # trimmed by resident/start.sh) and is copied to any stick that attaches. Hand tests still need the stick.
+  _res=0; [ "$(basename "$0")" = follow.sh ] && [ -f /tmp/.ndg_resident ] && kill -0 "$(cat /tmp/.ndg_resident 2>/dev/null)" 2>/dev/null && _res=1
+  case "$(basename "$0")" in 52-*|54-*|57-*) ;; *) [ -f /tmp/.ndg_nousb ] && [ $_res = 0 ] && { echo "REFUSED: the stick has been removed - CAN transmit needs it for its frame log"; exit 5; };; esac
+  [ $_res = 1 ] && note "58: resident session (no stick): follower allowed, frame log in RAM ($LOG)"
   CSD=""
   # NOT awk -v: busybox awk -v crashes on 260128 (free(): invalid pointer) -> empty -> wrongly accepted /run.
   # Plain shell parse of /proc/mounts; require a TMPFS (RAM-only) that is not noexec.

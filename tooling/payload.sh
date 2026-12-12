@@ -87,8 +87,8 @@ stamp "payload start (SINON exec)"
 rm -f /tmp/.ndg_nousb; echo "$HERE" > /tmp/.ndg_stick_dir; echo "$STICK_MNT" > /tmp/.ndg_stick_mnt
 # >>> mod:resident
 # resident session: HERE is the RAM stand-in (/tmp/.ndg_home), not a stick -> modules see "no stick" for the whole session
-# (CAN transmit, recordings and recon refuse; logs stay in RAM)
-[ "${NDG_RESIDENT:-0}" = 1 ] && { touch /tmp/.ndg_nousb; stamp "resident mode (no stick: CAN transmit and recordings off)"; }
+# (recordings, recon and hand CAN tests refuse; logs stay in RAM; the AA follower is the one transmit exception)
+[ "${NDG_RESIDENT:-0}" = 1 ] && { touch /tmp/.ndg_nousb; stamp "resident mode (no stick: recordings and hand CAN tests off; only the AA turn-by-turn follower may transmit, frame log in RAM)"; }
 # <<< mod:resident
 fi
 # The car's busybox has NO `timeout` applet -> a no-op fallback would make EVERY T call un-capped, so one
