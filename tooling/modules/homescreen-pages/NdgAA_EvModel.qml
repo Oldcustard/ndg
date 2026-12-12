@@ -10,6 +10,12 @@ Item {
     property string evStatus: ""
     property int evSent: 0
     property string capSrc: ""              // the shim's own log: "capacity N Wh (source)", "charging curve SENT / NOT sent"
+    property int capWh: 0                   // size the shim last SENT ("capacity N Wh (source)")
+    property int capCfg: 0                  // size the shim loaded with ("config: capacity=N Wh")
+    // what Maps gets, in the shim's order: sent value > a set EV_AA_CAPACITY_WH (config differs from the 49 kWh default) > car BMS via CAN > default
+    property bool capCan: cc.hub && !isNaN(cc.hub.num("CAPWH"))
+    property real capShownWh: cc.capWh > 0 ? cc.capWh : (cc.capCfg > 0 && cc.capCfg !== 49000 ? cc.capCfg : (cc.capCan ? cc.hub.num("CAPWH") : (cc.capCfg > 0 ? cc.capCfg : 49000)))
+    property string capShownSrc: cc.capSrc !== "" ? cc.capSrc : (cc.capCfg > 0 && cc.capCfg !== 49000 ? "your setting EV_AA_CAPACITY_WH" : (cc.capCan ? "car BMS via CAN" : "the Inster's 49 kWh (not read from this car)"))
     property int curveSent: -1
     property bool inster: !(cc.hub && cc.hub.sup && cc.hub.sup.class && cc.hub.sup.class !== "inster")
     function refreshEv() {
@@ -17,7 +23,9 @@ Item {
         cc.pg.readFile("/tmp/ev_aa_model.log", function(t) {
             if (t === "") { cc.evStatus = ""; return }
             var n = t.split("ENERGY MODEL SENT").length - 1; cc.evSent = n
-            var m = t.match(/capacity \d+ Wh \(([^)]*)\)/g); if (m) cc.capSrc = m[m.length - 1].replace(/^capacity \d+ Wh \(/, "").replace(/\)$/, "")
+            var m = t.match(/capacity \d+ Wh \(([^)]*)\)/g); if (m) { var lm = m[m.length - 1]; cc.capSrc = lm.replace(/^capacity \d+ Wh \(/, "").replace(/\)$/, ""); cc.capWh = Number(lm.match(/\d+/)[0]) }
+            // before the phone connects: the size the shim loaded with ("config: capacity=N Wh"; EV_AA_CAPACITY_WH or the default)
+            var g = t.match(/config: capacity=(\d+) Wh/g); if (g) cc.capCfg = Number(g[g.length - 1].match(/\d+/)[0])
             var c = t.lastIndexOf("charging curve SENT"), d = t.lastIndexOf("charging curve NOT sent"); if (c >= 0 || d >= 0) cc.curveSent = c > d ? 1 : 0
             cc.evStatus = n > 0 ? "Sending to Maps"
                         : (t.indexOf("PHONE REQUESTED") >= 0 ? "Phone asked for it, sending"
@@ -38,8 +46,8 @@ Item {
                      value: cc.pg.set.AA_EV_MODEL === 1 ? (cc.evStatus !== "" ? cc.evStatus : "Starts with the next phone connection") : "Off"
                      detail: cc.evSent > 0 ? (cc.evSent + " updates sent this session") : "" }
             NdgRow { label: "Battery"; vsize: 20
-                     value: (cc.hub && !isNaN(cc.hub.num("SoC")) ? cc.hub.num("SoC").toFixed(1) + " %" : "--") + " of " + (cc.hub && !isNaN(cc.hub.num("CAPWH")) ? (cc.hub.num("CAPWH") / 1000).toFixed(1) : "49.0") + " kWh"
-                     src: "SoC from CAN (cluster value) · size: " + (cc.capSrc !== "" ? cc.capSrc : (cc.hub && !isNaN(cc.hub.num("CAPWH")) ? "car BMS via CAN" : "the Inster's 49 kWh (not read from this car)")) }
+                     value: (cc.hub && !isNaN(cc.hub.num("SoC")) ? cc.hub.num("SoC").toFixed(1) + " %" : "--") + " of " + (cc.capShownWh / 1000).toFixed(1) + " kWh"
+                     src: "SoC from CAN (cluster value) · size: " + cc.capShownSrc }
             NdgRow { label: "Charging curve"; vsize: 20
                      value: (cc.curveSent === 0 || (cc.curveSent < 0 && !cc.inster)) ? "not sent: none known for this car" : "EVKX Inster LR · 80 kW peak"
                      valueColor: (cc.curveSent === 0 || (cc.curveSent < 0 && !cc.inster)) ? "#D9A441" : "#F0F1F2"
