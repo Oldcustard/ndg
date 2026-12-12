@@ -28,6 +28,23 @@ if [ "${NDG_RT:-0}" != 1 ] && [ "${NDG_SWITCHED:-0}" != 1 ] && [ -f "$HERE/ndg-s
     export NDG_SWITCHED=1 NDG_STICK_ROOT="$HERE"; cd "$HERE/NDG-$_sw" && exec sh ./payload.sh
   fi
 fi
+# >>> mod:resident
+# RESIDENT NDG (installed in /rw_data/ndg, started at boot by modules/resident/boot.sh): never two NDGs at once.
+# A stick run first CLAIMS (/tmp/.ndg_stick_claim), then looks for a live resident session. If there is one, the stick
+# ATTACHES: the resident session's RAM logs are copied onto the stick (logs/resident-<ts>/), no second NDG starts, and
+# the claim is dropped. The resident start waits 1 s after announcing itself and stands down if a claim is still there.
+if [ "${NDG_RESIDENT:-0}" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "${NDG_RECON_ONLY:-0}" != 1 ]; then
+  echo $$ > /tmp/.ndg_stick_claim
+  _rp=$(cat /tmp/.ndg_resident 2>/dev/null)
+  if [ -n "$_rp" ] && kill -0 "$_rp" 2>/dev/null; then
+    rm -f /tmp/.ndg_stick_claim
+    _a="$HERE/logs/resident-$(date +%Y%m%d-%H%M%S 2>/dev/null || cut -d. -f1 /proc/uptime)"; mkdir -p "$_a"
+    cp -a /tmp/.ndg_home/logs/. "$_a"/ 2>/dev/null; mkdir -p "$_a/nolog"; cp -a /tmp/.ndg_nolog/. "$_a/nolog"/ 2>/dev/null
+    echo "resident NDG is running (pid $_rp): stick attached, its RAM logs copied here; no second NDG started" > "$_a/ATTACH.txt"
+    sync; exit 0
+  fi
+fi
+# <<< mod:resident
 ts(){ date +%H:%M:%S 2>/dev/null || cut -d. -f1 /proc/uptime; }
 if [ "${NDG_RT:-0}" = 1 ]; then   # second stage (from RAM): same session, same folder, nothing re-created
   TS=$NDG_TS; SUBRUN=0; W=/tmp/.ndg; OUT="$HERE/logs/$TS"; L="$OUT/session.log"; SYNCPID=${NDG_SYNCPID:-}
@@ -60,6 +77,11 @@ stamp "payload start (SINON exec)"
 ( while :; do sleep 5; sync 2>/dev/null; done ) & SYNCPID=$!   # flush USB every 5s so a pulled stick loses <=5s of output
 # a new plug: the stick is back (logging on again); where modules find the stick and how to tell it is still there
 rm -f /tmp/.ndg_nousb; echo "$HERE" > /tmp/.ndg_stick_dir; echo "$STICK_MNT" > /tmp/.ndg_stick_mnt
+# >>> mod:resident
+# resident session: HERE is the RAM stand-in (/tmp/.ndg_home), not a stick -> modules see "no stick" for the whole session
+# (CAN transmit, recordings and recon refuse; logs stay in RAM)
+[ "${NDG_RESIDENT:-0}" = 1 ] && { touch /tmp/.ndg_nousb; stamp "resident mode (no stick: CAN transmit and recordings off)"; }
+# <<< mod:resident
 fi
 # The car's busybox has NO `timeout` applet -> a no-op fallback would make EVERY T call un-capped, so one
 # blocking command (e.g. dbus-send --print-reply to a non-answering dest) stalls the whole payload. Shell watchdog instead.
@@ -123,7 +145,9 @@ BIN="$CODE/bin"; [ -d "$BIN" ] || BIN="$CODE"
 # press the start-up safety notice's Confirm as soon as the car enables it. The app compiles that screen when it first
 # shows it, so the overlay must be bound before then (AppStandbyClock starts ~6 s after boot; SINON starts us ~5.8 s).
 # : was behind the AA probe -> bound at ~14 s = always too late. Default ON.
-if [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "$(setv STARTUP_CONFIRM)" != 0 ]; then
+if [ "${NDG_RESIDENT:-0}" = 1 ] && [ -s /tmp/.ndg_sbc/binds ]; then
+  echo "startup-confirm: armed by the resident boot hook before the launcher started ($(wc -l < /tmp/.ndg_sbc/binds) screen file(s))" >>"$L"; stamp "startup notice pre-armed (boot hook)"
+elif [ "$SUBRUN" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "$(setv STARTUP_CONFIRM)" != 0 ]; then
   NDG_LOG="$L" sh "$CODE/modules/startup-confirm/arm.sh" </dev/null; stamp "startup notice auto-press armed"
 fi
 # <<< mod:startup-confirm
@@ -309,7 +333,7 @@ rm -f /tmp/.ndg_canrec.pause
 # can1 sources are permanent. Read by ndg_canrx + runner.
 printf 'CLIM_SRC=can1\nSPD_SRC=can1\nDTE_SRC=can0\nODO_SRC=can0\nSOC_SRC=can0\nKW_SRC=can0\n' > /tmp/.ndg_src.conf
 # CAN recording = a developer tool: only with DEBUG_TOOLS=1 AND CAN_RECORD=1; into recordings/can/<ts>/
-CANREC=$(setv CAN_RECORD); case "$CANREC" in 0|1) ;; *) CANREC=0;; esac; dbg || CANREC=0
+CANREC=$(setv CAN_RECORD); case "$CANREC" in 0|1) ;; *) CANREC=0;; esac; dbg || CANREC=0; [ -f /tmp/.ndg_nousb ] && CANREC=0
 CANRECF="$HERE/recordings/can/$TS/can_all.log"
 if [ "$CANREC" = 1 ]; then mkdir -p "${CANRECF%/*}"; printf '%s\n' "$CANRECF" > /tmp/.ndg_canrec.tmp && mv -f /tmp/.ndg_canrec.tmp /tmp/.ndg_canrec
 else rm -f /tmp/.ndg_canrec; fi
