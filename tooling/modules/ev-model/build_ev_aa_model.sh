@@ -17,7 +17,15 @@ OUTDIR="$(cd "$HERE/../../bin" && pwd)"
 CC_ARGS='-O2 -fPIC -shared -std=gnu99 -Wall -Wextra -fvisibility=hidden -fno-stack-protector -D_FORTIFY_SOURCE=0'
 LD_ARGS='-ldl -lpthread'
 
-if [ "${NO_DOCKER:-0}" = "1" ]; then
+if [ -n "${CAR_LIBS:-}" ]; then
+  # CAR_LIBS=<dir with the head unit's libc.so.6, libdl.so.2, libpthread.so.0> (e.g. a firmware rootfs /lib):
+  # host gcc for the code, but every symbol binds to the car's own glibc 2.25 versions. No docker needed.
+  echo "[build] host gcc, linked against the car's glibc in $CAR_LIBS"
+  gcc $CC_ARGS -include "$HERE/carlibc_compat.h" -nostdlib -o "$OUTDIR/ev_aa_model.so" "$HERE/ev_aa_model_shim.c" \
+      "$CAR_LIBS/libc.so.6" "$CAR_LIBS/libdl.so.2" "$CAR_LIBS/libpthread.so.0"
+  strip --strip-unneeded "$OUTDIR/ev_aa_model.so"
+  if objdump -T "$OUTDIR/ev_aa_model.so" | grep -E 'GLIBC_2\.(1[8-9]|2[0-9]|3[0-9])'; then echo "[build] FAIL: symbol newer than 2.17"; exit 1; fi
+elif [ "${NO_DOCKER:-0}" = "1" ]; then
   echo "[build] host gcc (NOT glibc-2.25-safe; syntax check only)"
   gcc $CC_ARGS -o "$OUTDIR/ev_aa_model.so" "$HERE/ev_aa_model_shim.c" $LD_ARGS
 else

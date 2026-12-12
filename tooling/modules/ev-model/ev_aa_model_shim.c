@@ -387,8 +387,15 @@ static int read_soc_percent(void)
         char *kw;
         if ((kw = strstr(line, "int32")) || (kw = strstr(line, "uint32")) || (kw = strstr(line, "int16")) ||
             (kw = strstr(line, "byte"))  || (kw = strstr(line, "double")) || (kw = strstr(line, "variant"))) {
-            char *q = kw; while (*q && (*q < '0' || *q > '9') && *q != '-') q++;
-            if (*q && soc < 0) { int v = atoi(q); if (v >= 0 && v <= 100) soc = v; }
+            char *q = kw; while (*q && *q != ' ') q++;   /* skip the type word ("int32" holds digits itself) */
+            while (*q && (*q < '0' || *q > '9') && *q != '-') q++;
+            /* parse the whole number: on 3D-High (IONIQ 6, fw 260319) get_bat_state replies "double 5.16389e-314",
+             * a non-double bit pattern that atoi() read as 5 %. Accept only a plain 0..100 value; reject
+             * exponents and denormal junk (anything above 0 but below 0.5 %). */
+            if (*q && soc < 0 && !strpbrk(q, "eE")) {
+                char *end; double v = strtod(q, &end);
+                if (end != q && v >= 0 && v <= 100 && !(v > 0 && v < 0.5)) soc = (int)(v + 0.5);
+            }
         }
     }
     pclose(p);
