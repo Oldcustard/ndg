@@ -196,18 +196,24 @@ static const char *carword(const char *j){
   return (is_ax_json(j) && strstr(j,"\"CARFAM\":\"2D\"")) ? "Inster (AX, 2D)" : "untested 2D/3DL car (not an Inster; TRY_UNTESTED=1)"; }
 /* Inster (classic) frame -> the 3D-High frame AppNavi sends for the same content (canDBGen >= 2 branch). */
 #define SWN(x) ((uint8_t)((((x) >> 4) & 0x0F) | (((x) & 0x0F) << 4)))
+/* CAR-CHECKED 2026-12-12 against AppNavi's own frames on an IONIQ 6 (fw 260319, HU CAN-TX capture during built-in
+ * guidance): 0x4CC km = `43 00 00 FF 01 00 F1 70` (1.7 km: d6 high nibble F, not 0); 0x640 bar = `FF FF FF 00 FF FF FF LL`
+ * (d6 FF; also FF when idle); 0x4E8 d3 = the icon byte AppNavi last sent on 0x4CC (`31 11 3A 24 03 00 60 00` while 0x4CC
+ * shows 0x24). Everything else below matched as theorised. */
+static uint8_t g_icon3d = 0xFF;   /* d3 of the last 0x4CC built here: repeated in 0x4E8 d3 */
 static uint16_t to3g(uint16_t id, const uint8_t c[8], uint8_t n[8]){
   memcpy(n,c,8);
   switch (id){
   case 0x115:
-    if (c[0]==0x08 || c[0]==0x02){ n[7]=0; return 0x4CC; }      /* idle/clear or route-active no-turn */
+    if (c[0]==0x08 || c[0]==0x02){ n[7]=0; g_icon3d=n[3]; return 0x4CC; }   /* idle/clear or route-active no-turn */
     n[4]=c[5]; n[5]=c[4];                                        /* 3D-High 0x4CC: distance little-endian */
-    if (c[6]>>4){ n[3]=0xFF; n[6]=SWN(c[6]); n[7]=SWN(c[7]); }   /* km: unit in low nibble, tenths in high nibble */
+    if (c[6]>>4){ n[3]=0xFF; n[6]=(uint8_t)(0xF0|(c[6]>>4)); n[7]=SWN(c[7]); }   /* km: F + unit, tenths in high nibble */
     else if (c[0]!=0x0D && c[0]!=0x1F && c[0]!=0x19){ n[3]=0xFF; n[6]=0xF0; n[7]=0; } /* far metres */
     else { n[6]=0; n[7]=0; }                                     /* near metres (0x0D/0x1F/0x19) */
-    return 0x4CC;
-  case 0x123: n[0]=c[1]; n[1]=c[0]; n[2]=SWN(c[2]); n[3]=(uint8_t)(((c[3]>>6)&3)|((c[3]&0x0F)<<4)); n[4]=c[5]; n[5]=c[4]; n[6]=SWN(c[6]); return 0x640;
-  case 0x1E7: n[0]=SWN(c[0]); n[4]=c[5]; n[5]=c[4]; n[6]=(uint8_t)(((c[6]&3)<<6)|(((c[6]>>2)&3)<<4)|((c[6]>>4)&0x0F)); return 0x4E8;
+    g_icon3d=n[3]; return 0x4CC;
+  case 0x123: if (!memcmp(c,BAR_IDLE,8)){ static const uint8_t I3[8]={0xFF,0xFF,0xFF,0x00,0xFF,0xFF,0xFF,0x00}; memcpy(n,I3,8); return 0x640; }  /* AppNavi 3DH idle */
+    n[0]=c[1]; n[1]=c[0]; n[2]=SWN(c[2]); n[3]=(uint8_t)(((c[3]>>6)&3)|((c[3]&0x0F)<<4)); n[4]=c[5]; n[5]=c[4]; n[6]=0xFF; return 0x640;
+  case 0x1E7: n[0]=SWN(c[0]); n[3]=g_icon3d; n[4]=c[5]; n[5]=c[4]; n[6]=(uint8_t)(((c[6]&3)<<6)|(((c[6]>>2)&3)<<4)|((c[6]>>4)&0x0F)); return 0x4E8;
   case 0x227: n[3]=(uint8_t)((c[3]&7)<<5); n[4]=(uint8_t)((c[4]>>5)&7); return 0x0C7;   /* status<<5, connector in b0-2 */
   case 0x558: { unsigned D=((unsigned)c[5]<<3)|(c[6]>>5), T=((unsigned)(c[6]&0x1F)<<5)|(c[7]>>3);
                 n[5]=(uint8_t)(D&0xFF); n[6]=(uint8_t)(((D>>8)&7)|((T&0x1F)<<3)); n[7]=(uint8_t)((T>>5)&0x1F); return 0x4ED; }  /* Intel */
