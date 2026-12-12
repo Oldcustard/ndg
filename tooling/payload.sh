@@ -38,10 +38,18 @@ if [ "${NDG_RESIDENT:-0}" != 1 ] && [ "${NDG_RT:-0}" != 1 ] && [ "${NDG_RECON_ON
   _rp=$(cat /tmp/.ndg_resident 2>/dev/null)
   if [ -n "$_rp" ] && kill -0 "$_rp" 2>/dev/null; then
     rm -f /tmp/.ndg_stick_claim
-    _a="$HERE/logs/resident-$(date +%Y%m%d-%H%M%S 2>/dev/null || cut -d. -f1 /proc/uptime)"; mkdir -p "$_a"
-    cp -a /tmp/.ndg_home/logs/. "$_a"/ 2>/dev/null; mkdir -p "$_a/nolog"; cp -a /tmp/.ndg_nolog/. "$_a/nolog"/ 2>/dev/null
-    echo "resident NDG is running (pid $_rp): stick attached, its RAM logs copied here; no second NDG started" > "$_a/ATTACH.txt"
-    sync; exit 0
+    _a="$HERE/logs/resident-$(date +%Y%m%d-%H%M%S 2>/dev/null || cut -d. -f1 /proc/uptime)"; mkdir -p "$_a/nolog"
+    echo "resident NDG is running (pid $_rp): stick attached, its RAM logs are copied here (again every 30 s while anything changed, until the stick is pulled or the session ends); no second NDG started" > "$_a/ATTACH.txt"
+    # copy now, then keep the stick copy current while it stays mounted (the session keeps logging after the plug)
+    _rs(){ cp -a /tmp/.ndg_home/logs/. "$_a"/ 2>/dev/null; cp -a /tmp/.ndg_nolog/. "$_a/nolog"/ 2>/dev/null; touch /tmp/.ndg_attach_mark; sync; }
+    _rs
+    ( trap '' HUP; while sleep 30; do
+        grep -q " $HERE " /proc/mounts 2>/dev/null && [ -d "$_a" ] || exit 0
+        kill -0 "$_rp" 2>/dev/null || { _rs; echo "resident session ended (last copy $(date +%H:%M:%S 2>/dev/null))" >> "$_a/ATTACH.txt"; sync; exit 0; }
+        [ -n "$(find /tmp/.ndg_home/logs /tmp/.ndg_nolog -type f -newer /tmp/.ndg_attach_mark 2>/dev/null | head -n 1)" ] && _rs
+      done ) </dev/null >/dev/null 2>&1 &
+    echo $! > /tmp/.ndg_attach_sync
+    exit 0
   fi
 fi
 # <<< mod:resident
