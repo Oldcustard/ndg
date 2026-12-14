@@ -558,18 +558,20 @@ else mkdir -p "$NDG_DBT" && sed "s#</busconfig>#<!-- NDG hu_can_tx (RAM-only, li
 fi
 for p in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null); case "$c" in *SetCANMicomRecv*|*"micom.audio',eavesdrop"*) kill "${p#/proc/}" 2>/dev/null;; esac; done
 ( dbus-monitor --system "type='method_call',interface='com.lge.car.micom.audio',eavesdrop='true'" "type='signal',interface='com.lge.car.micom.audio'" 2>&1 |
-  while IFS= read -r l; do printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$l"; done >> "$OUT/hu_audio.log" ) </dev/null &
+  while IFS= read -r l; do read -r _up _r < /proc/uptime; printf '%s %s\n' "$_up" "$l"; done >> "$OUT/hu_audio.log" ) </dev/null &
 set --; for m in $NDG_DBM; do set -- "$@" "type='method_call',interface='com.lge.car.micom.can',member='$m',eavesdrop='true'"; done
-# + the last 0x115 / 0x123 / 0x1E7 payload ANY app asked MICOM to send -> /tmp/.ndg_hu_<id> (8 hex bytes, RAM).
+# + the last 0x115 / 0x123 / 0x1E7 (3D-High: 0x4CC / 0x640 / 0x4E8) payload ANY app asked MICOM to send -> /tmp/.ndg_hu_<id> (8 hex bytes, RAM).
 #   AppNavi keeps sending its own no-route 0x115 (type 08, compass) and 0x1E7 while Android Auto guides, which overwrites
 # our arrow until our next frame (on-car: up to 25 s blank). CANService nav-follow reads these files and re-sends its
 #   current frame when another app's differs. Listen-only like the rest of this capture.
+#   The uptime stamp comes from the `read` builtin: `cut` was a fork per line (60-100 ms each on the car, three lines
+#   per frame), which delayed every captured frame by ~300 ms. The follower re-asserts ours within ~50 ms of these files.
 ( dbus-monitor --system "$@" 2>&1 |
-  while IFS= read -r l; do printf '%s %s\n' "$(cut -d' ' -f1 /proc/uptime)" "$l" >> "$OUT/hu_can_tx.log"
+  while IFS= read -r l; do read -r _up _r < /proc/uptime; printf '%s %s\n' "$_up" "$l" >> "$OUT/hu_can_tx.log"
     case "$l" in *member=SetCANMicomRecv*) _nx=1; continue;; "method "*|"signal "*|"error "*) _nx=0; continue;; esac
     [ "${_nx:-0}" = 1 ] || continue
     set -- $l
-    case "$1 $2 $3" in "01 15 08"|"01 23 08"|"01 e7 08") _nx=0
+    case "$1 $2 $3" in "01 15 08"|"01 23 08"|"01 e7 08"|"04 cc 08"|"06 40 08"|"04 e8 08") _nx=0
       printf '%s %s %s %s %s %s %s %s\n' "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" > "/tmp/.ndg_hu_$2.tmp" && mv -f "/tmp/.ndg_hu_$2.tmp" "/tmp/.ndg_hu_$2";;
     [0-9a-f][0-9a-f]\ [0-9a-f][0-9a-f]\ [0-9a-f][0-9a-f]) _nx=0;;
     esac

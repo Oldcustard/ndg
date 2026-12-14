@@ -13,7 +13,10 @@ Appendix B/C; same 7 binary fingerprints as our 260128).
 ## Approval scope (AGENTS.md CAN rule, "AA → cluster turn-by-turn WHILE DRIVING")
 - ONLY the four nav-display frames: `0x115` arrow/distance, `0x123` bar, `0x1E7` destination, ISO-TP `0x49B` text (via
   `SetCANTPMicomRecv`). Enforced in `bin/CANService` twice: the hard allowlist (unchanged) + a nav-follow guard that
-  refuses every other allowlisted ID (0x4E8/0x4CC/0x227/0x558 → rc 3), tested.
+  refuses every other allowlisted ID (0x4E8/0x4CC/0x558 → rc 3), tested.
+- Since 2026-12-13 (owner-approved) the follower also mirrors AppNavi's **route-state** frame: `0x227` status 1 /
+  connector 0 → on a 3D-High car `0x0C7 ff 00 00 20 00 00 00 00` at route start, status 0 (`ff 00 00 00 …`) at the end.
+  That is the 5th frame, the one the factory nav sends at route start (see "Route state" below). `AA_TBT_ROUTE_STATE=0` turns it off.
 - ONLY while AA navigation is active AND the stick setting `AA_CLUSTER_TBT=1` (and the car is the Inster: `CARFAM 2D`).
 - Values ONLY from the phone's guidance (no presets, nothing invented: unknown distance / unsupported maneuver / missing ETA
   → that field is not shown).
@@ -212,6 +215,29 @@ the stick is **0 bytes** (see below).
 - **0x8007 pairing fixed:** entry i belongs to 0x8006 destination i. On a route with a stop, Maps sends only the next one. The
   cluster destination page then shows **the next stop with its own name** (`dest_kind` "next stop"), never the next stop's
   distance under the final destination's name. With every entry present it shows the final destination.
+
+## Route state: `0x0C7` (3D-High) = `0x227` status 1 (2D)
+
+The 3D-High cluster appears to need a "a route is active" frame before it draws the arrow frames at all. Evidence from
+two of the car's own captures on the IONIQ 6 (`nu_can_tx.log`, AppNavi = the sender):
+
+| frame | built-in nav **routing** (2026-12-12 065102) | AA driving, **no** built-in route (2026-12-13 061519) |
+|---|---|---|
+| `0x0C7` | `ff 00 00 20 00 00 00 00` once, at route start (149.7 s; first `0x4CC` type 02 at 149.2) | `ff 00 00 00 00 00 00 00` (x2) |
+| `0x4DF` | `00 00 08 00 00 00 00 00` once, 14 s in | never |
+| `0x63E` / `0x642` | present | `0x641` instead |
+
+`0x0C7` is `0x227` translated by `to3g()` (`d3 = status<<5`); the round-3 route-start sequence above lists `0x227` in the
+same place. Without it the follower's `0x4CC/0x640/0x4E8` frames reach the MICOM (every call answers `method_return`) and
+nothing is drawn — the 17:15 drive shipped 1115 such frames and the cluster stayed blank.
+
+Implementation (`ndg_cantx.c`, nav-follow): the route state is sent **first**, before the first arrow of a guidance
+(`rs_frame()` + `g_rs`, which makes the `0x227` call use the NAV interlock instead of the precond relay's), re-asserted
+every 30 s (`RS_REASSERT_MS`, in case the cluster missed it), and cancelled together with the other clears. Skipped while
+the precond relay holds its own `0x227` status 2, and off with `AA_TBT_ROUTE_STATE=0`. Dry-run verified: `ay=[00 C7 08 FF
+00 00 20 00 00 00 00]` at t+2 ms, arrow at t+43 ms, `ay=[00 C7 08 FF 00 00 00 00 00 00 00]` on the clear; with the setting
+off there is no `0x0C7` at all. **Not yet driven** — if the arrow still does not appear, the next candidates are `0x4DF` and
+the `0x4A3` value changes.
 
 ## Lane guidance on the cluster (approved): icon numbering found, mapping NOT confirmed, so nothing is sent yet
 AppNavi RE (AppNavi 260127, Ghidra; decompiles in `tmp/ghidra_navcluster/out/`):

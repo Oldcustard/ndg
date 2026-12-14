@@ -31,8 +31,8 @@ M=$(grep -o 'send_call("[^"]*","[^"]*","[^"]*","[^"]*"' "$HERE/ndg_cantx.c" | so
 [ "$(grep -c 'SetCANTPMicomRecv",ay' "$HERE/ndg_cantx.c")" = 1 ] && grep -q 'ay\[0\]=0x04; ay\[1\]=0x9B;' "$HERE/ndg_cantx.c" \
   && echo "  PASS: the single TP call site hard-codes ID 0x49B" || { echo "  FAIL: TP call site"; exit 1; }
 grep -n 'ALLOWED_IDS\[\] *=' "$HERE/ndg_cantx.c" | sed 's/^/  allowlist: /'
-grep -q '^static const uint16_t ALLOWED_IDS\[\] = { 0x4E8, 0x4CC, 0x115, 0x123, 0x1E7, 0x227, 0x558 };$' "$HERE/ndg_cantx.c" && [ "$(grep -c 'ALLOWED_IDS\[\] *=' "$HERE/ndg_cantx.c")" = 1 ] \
-  && echo " PASS: allowlist is exactly {0x4E8,0x4CC,0x115,0x123,0x1E7,0x227,0x558} + TP 0x49B (approved evening)" || { echo " FAIL: allowlist differs from the approved set"; exit 1; }
+grep -q '^static const uint16_t ALLOWED_IDS\[\] = { 0x4E8, 0x4CC, 0x63E, 0x115, 0x123, 0x1E7, 0x227, 0x558 };$' "$HERE/ndg_cantx.c" && [ "$(grep -c 'ALLOWED_IDS\[\] *=' "$HERE/ndg_cantx.c")" = 1 ] \
+  && echo " PASS: allowlist is exactly {0x4E8,0x4CC,0x63E,0x115,0x123,0x1E7,0x227,0x558} + TP 0x49B (0x63E = 3D-High TBT list, HUD experiment)" || { echo " FAIL: allowlist differs from the approved set"; exit 1; }
 # behavioural: the BUILT binary refuses every non-allowlisted ID before any interlock/D-Bus step (dry-run: no socket at all)
 for id in 0x0C7 0x4ED 0x0E8 0x4A2 0x49B 0x116 0x7DF; do
   NDG_CANALL=/nonexistent NDG_CANJSON=/nonexistent "$OUT/CANService" --dry-run send $id 00 00 00 40 03 00 00 00 >/dev/null 2>&1 && r=0 || r=$?
@@ -47,8 +47,8 @@ echo "  PASS: approved IDs with non-vendor payloads are refused (rc 8): AppSetup
 strings -a "$OUT/CANService" | grep -q '40 03\|COND_START' && { echo "  FAIL: old 0x0C7 START payload text present"; exit 1; } || true
 # nav-follow (AA turn-by-turn while driving, the maintainer late; + Maps precond relay 0x227/0x558, night):
 # nav IDs under the FOLLOW interlock, 0x227/0x558 under the PRECOND interlock, nothing else; no new D-Bus/ID surface
-grep -q 'if (g_follow && !(id==ID_NAV||id==ID_BAR||id==ID_DEST||id==ID_PCST||id==ID_PCDT)){' "$HERE/ndg_cantx.c" && grep -q 'int fo = pcid ? pc_follow_ok' "$HERE/ndg_cantx.c" \
-  && echo "  PASS: nav-follow guard in tx(): only 0x115/0x123/0x1E7 (+TP 0x49B) and 0x227/0x558 (PRECOND interlock)" || { echo "  FAIL: nav-follow guard"; exit 1; }
+grep -q 'if (g_follow && !(id==ID_NAV||id==ID_BAR||id==ID_DEST||id==ID_PCST||id==ID_PCDT||id==ID_LIST)){' "$HERE/ndg_cantx.c" && grep -q 'int fo = pcid ? pc_follow_ok' "$HERE/ndg_cantx.c" \
+  && echo "  PASS: nav-follow guard in tx(): only 0x115/0x123/0x1E7 (+TP 0x49B), 0x227/0x558 (PRECOND) and 0x63E (3D TBT list)" || { echo "  FAIL: nav-follow guard"; exit 1; }
 for t in "0x4E8 01 00 00 00 14 00 01 00" "0x4CC 02 00 00 00 00 00 00 00" "0x0C7 00 00 00 40 03 00 00 00" "0x7DF 02 01 00 00 00 00 00 00"; do
   NDG_CANALL=/nonexistent NDG_CANJSON=/nonexistent NDG_AANAV=/nonexistent NDG_SETTINGS=/nonexistent "$OUT/CANService" --dry-run nav-follow-probe $t >/dev/null 2>&1 && r=0 || r=$?
   [ $r = 3 ] || { echo "  FAIL: nav-follow-probe [$t] rc=$r (want 3)"; exit 1; }; done

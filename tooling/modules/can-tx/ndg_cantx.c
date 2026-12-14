@@ -15,6 +15,9 @@
  * 0x0C7 (Fidel10/WiCAN Ioniq 5 battery conditioning) was REMOVED (decision A): it is a 3DHigh HU message,
  *   the Inster (2D) equivalent is 0x227 + 0x558 (PRECONDITIONING.md). 0x227/0x558 are planned but NOT approved: the hub
  *   shows them as dry-run text only; this binary cannot send them (or 0x0C7) - refused with rc 3 like any other ID.
+ *   (Fork note: 0x0C7 is never accepted as a requested ID. On a 3D-High car to3g() turns 0x227 into 0x0C7 - upstream
+ *   behaviour for the precond relay - and nav-follow's ROUTE STATE uses that path, limited in tx() to AppNavi's own two
+ *   payloads ff 00 00 20 / ff 00 00 00 00 00 00 00.)
  * The allowlist and the 0x4CC/0x4E8 payload rules are HARD-CODED below (not configurable, no bypass flag, no env).
  * Nothing else is ever called: no other MICOM method, no other bus, no ISO-TP/UDS, no CAN socket at all.
  *
@@ -139,8 +142,8 @@
 static int rb_type_ok(uint8_t t){
   int b = (t&0xF0)==0x60 || (t&0xF0)==0xC0, k=t&0x0F;
   return b && (k==0||k==1||k==3||k==4||k==6||k==8||k==9||k==11); }
-static const uint16_t ALLOWED_IDS[] = { 0x4E8, 0x4CC, 0x115, 0x123, 0x1E7, 0x227, 0x558 };
-#define ALLOWED_TXT "{0x4E8,0x4CC,0x115,0x123,0x1E7,0x227,0x558; TP 0x49B}"
+static const uint16_t ALLOWED_IDS[] = { 0x4E8, 0x4CC, 0x63E, 0x115, 0x123, 0x1E7, 0x227, 0x558 };
+#define ALLOWED_TXT "{0x4E8,0x4CC,0x63E,0x115,0x123,0x1E7,0x227,0x558; TP 0x49B}"
 #define ID_TP_TEXT 0x49B          /* the ONLY ISO-TP ID; only via tx_tp() */
 #define ID_NAV  0x115
 #define ID_BAR  0x123
@@ -162,6 +165,11 @@ static const uint8_t PC_CANCEL[8]  = {0xFF,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
 static const uint8_t PC_DT_INV[8]  = {0xFF,0x00,0x00,0x00,0x00,0xFF,0xFF,0xF8};
 #define ID_CLUSTER 0x4E8
 #define ID_ICON    0x4CC
+/* 3D-High cluster "TBT list" (AppNavi sendClusterTBTListInfo_Linux, 3gen). 8-byte frame, four little-endian
+   16-bit distances: AppNavi sends [.. d .. ..] with the distance to the next manoeuvre counting down (m), plus
+   an all-FF clear. HUD experiment: the HUD may need the list, not just the arrow (see AA_TBT_LIST). */
+#define ID_LIST    0x63E
+static const uint8_t LIST_CLEAR[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 static const uint8_t ICON_REQ[8]   = {0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
 /* neutral 0x4E8: tenths 0 / unit m, value 0, flag F (none) -- Fidel10/WiCAN layout */
 static const uint8_t CLUSTER_CLEAR[8] = {0x00,0x00,0x00,0x00,0x00,0x00,0x0F,0x00};
@@ -228,8 +236,18 @@ static const char *p_status = "/tmp/.ndg_cantx.json";
 static const char *P_AANAV = "/tmp/.ndg_aa_nav.json", *P_SETTINGS = "/tmp/.ndg_settings.conf", *P_FOLLOWPID = "/tmp/.ndg_cantx.follow.pid";
 #define FOLLOW_STALE_MS 3000   /* nav record older than this -> clear */
 #define FOLLOW_GAP_MS   500    /* nav-follow: every ID <= 2 Hz */
+#define REACT_GAP_MS    150    /* nav-follow RE-ASSERT (only right after another app replaced our frame on the cluster): */
+#define REACT_MAX_S     5      /*   per-ID gap 150 ms and at most 5 per rolling second, i.e. <= ~6.7 Hz only while under attack */
+static int g_fast = 0;         /* 1 = this tx() is such a re-assert (rate limiter uses REACT_GAP_MS) */
 static int g_follow = 0;       /* 1 = nav-follow policy: FOLLOW / PRECOND interlocks instead of PARKED */
 static int g_ptimer = 0;       /* 1 = precond-timer policy: TIMER interlock (fresh data + 2D) instead of PARKED, 0x227/0x558 only */
+/* nav-follow's ROUTE STATE frame (see nav_follow). AppNavi sends it on a 3D-High car as 0x0C7 = ff 00 00 20 00 00 00 00
+   when a route starts (and ff 00 00 00 .. = no route); it is the 2D 0x227 (status<<5) translated by to3g(). g_rs makes
+   that one TX call use the NAV interlock instead of the preconditioning relay's. */
+static int g_rs = 0;
+static int g_rs_on = 0;       /* 1 = our route-state ACTIVE frame is standing (the cancel is owed) */
+static int g_list_on = 0;     /* 1 = our 0x63E TBT list is standing (the all-FF clear is owed) */
+#define RS_REASSERT_MS 30000   /* re-send the route state every 30 s while guiding (AppNavi: once per route) */
 #define PC_PERIOD_MS 5100  /* relay 0x558 cadence (AppNavi >= 5001 ms) */
 #define PC_GRACE_MS 10000  /* record stale / guidance off this long -> vendor cancel */
 static char g_follow_why[400] = "";
@@ -253,6 +271,29 @@ static int hu_last(const char *lo, uint8_t b[8], long *mt){
   FILE *f=fopen(p,"r"); if (!f) return 0; unsigned v[8]; int n=fscanf(f,"%x %x %x %x %x %x %x %x",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7]); fclose(f);
   if (n!=8) return 0; for (int i=0;i<8;i++) b[i]=(uint8_t)v[i];
   *mt = (long)st.st_mtim.tv_sec*1000L + st.st_mtim.tv_nsec/1000000; return 1; }
+/* 3D-High: what we last SENT on 0x4CC / 0x640 / 0x4E8 after to3g() (AppNavi overwrites those, not the Inster IDs).
+ * [0]=0x4CC [1]=0x640 [2]=0x4E8; g_w3dv[k]=1 once sent. */
+static uint8_t g_w3d[3][8]; static int g_w3dv[3];
+static int w3d_k(uint16_t wid){ return wid==0x4CC?0:wid==0x640?1:wid==0x4E8?2:-1; }
+/* The capture (/tmp/.ndg_hu_<lo>) is written by a shell loop that reads dbus-monitor: under load it lags 0.5-1 s behind
+   the bus. So the file can still hold a frame WE sent one or two sends ago while g_w3d[] already holds the newest one,
+   and comparing against "the newest" alone raised a bogus "another app sent ... over ours" for our own older frame
+   (109 of 191 alarms on the 2026-12-14 13:38 drive). A captured frame is "ours" if it is ANY of our last few. */
+#define W3D_HIST 8
+static uint8_t g_wh[3][W3D_HIST][8]; static int g_whn[3];
+static long g_over_hm = 0;   /* capture time of the frame that was flagged */
+static void w3d_remember(int k, const uint8_t w[8]){ memcpy(g_wh[k][g_whn[k]%W3D_HIST],w,8); g_whn[k]++; }
+static int w3d_ours(int k, const uint8_t b[8]){ int i, n = g_whn[k]<W3D_HIST?g_whn[k]:W3D_HIST;
+  for (i=0;i<n;i++) if (!memcmp(g_wh[k][i],b,8)) return 1; return 0; }
+/* another app sent its own frame for our Inster ID `id` (or its 3D-High twin) after `since` (wall ms) and it differs
+ * from ours -> 1, hb = their payload. The capture writes /tmp/.ndg_hu_<lo byte> for 0x115/0x123/0x1E7/0x4CC/0x640/0x4E8. */
+static int hu_over(uint16_t id, const uint8_t ours[8], long since, uint8_t hb[8]){
+  long hm; char lo[4]; snprintf(lo,sizeof lo,"%02x",id&0xFF);
+  if (hu_last(lo,hb,&hm) && hm > since+50 && memcmp(hb,ours,8)){ g_over_hm=hm; return 1; }
+  uint16_t t = id==0x115?0x4CC : id==0x123?0x640 : id==0x1E7?0x4E8 : 0; int k=w3d_k(t);
+  if (k>=0 && g_w3dv[k]){ snprintf(lo,sizeof lo,"%02x",t&0xFF);
+    if (hu_last(lo,hb,&hm) && hm > since+50 && !w3d_ours(k,hb)){ g_over_hm=hm; return 1; } }
+  return 0; }
 static void sleep_ms(long ms){ if (ms<=0) return; struct timespec r={ms/1000,(ms%1000)*1000000L}; while (nanosleep(&r,&r)<0 && errno==EINTR && !g_stop); }
 static long t_start;
 static void wall_str(char *b, size_t n){
@@ -292,6 +333,10 @@ static void logf_(const char *fmt, ...){
 /* ------------------------------------------------------------------ policy checks */
 static int id_allowed(long id){ for (size_t i=0;i<sizeof ALLOWED_IDS/sizeof ALLOWED_IDS[0];i++) if (id==ALLOWED_IDS[i]) return 1; return 0; }
 static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
+  if (id==ID_LIST){            /* 3D-High TBT list (HUD experiment, AA_TBT_LIST=1): only the shape nav-follow builds
+                                  (00 00 dd dd AA 00 01 00, next distance little-endian in b2-3) or the all-FF clear */
+    if (!memcmp(d,LIST_CLEAR,8) || (!d[0] && !d[1] && d[4]==0xAA && !d[5] && d[6]==0x01 && !d[7])) return 1;
+    *why="0x63E payload must be 00 00 dd dd AA 00 01 00 or all FF"; return 0; }
   if (id==ID_ICON){ if (!memcmp(d,ICON_REQ,8)) return 1; *why="0x4CC payload must be 02 00 00 00 00 00 00 00"; return 0; }
   if (id==ID_CLUSTER){
     if ((d[0]&0x0F) > 4){ *why="0x4E8 unit nibble must be 0..4"; return 0; }
@@ -477,7 +522,14 @@ static int dbus_open(char *err, size_t en){
 static long last_any=-100000, last_disp[2]={-100000,-100000};   /* [0]=0x4E8 [1]=0x4CC */
 static long last_id[8]={-100000,-100000,-100000,-100000,-100000,-100000,-100000,-100000};   /* 115 123 1E7 227 558 49B */
 static int  idx_of(uint16_t id){ return id==ID_NAV?0:id==ID_BAR?1:id==ID_DEST?2:id==ID_PCST?3:id==ID_PCDT?4:id==ID_TP_TEXT?5:-1; }
-static long gap_of(uint16_t id){ long g = id==ID_PCDT?1000 : (id==ID_PCST||id==ID_TP_TEXT)?500 : 200; return (g_follow && g<FOLLOW_GAP_MS) ? FOLLOW_GAP_MS : g; }
+static long gap_of(uint16_t id){ long g = id==ID_PCDT?1000 : (id==ID_PCST||id==ID_TP_TEXT)?500 : 200;
+  if (!g_follow) return g; return (g_fast && g<=FOLLOW_GAP_MS) ? REACT_GAP_MS : (g<FOLLOW_GAP_MS?FOLLOW_GAP_MS:g); }
+/* reactive re-assert budget (see REACT_GAP_MS); stamps a slot when it grants, so the caller must then send */
+static long g_rb_t[REACT_MAX_S]; static int g_rb_n=0;
+static int react_ok(void){ long now=mono_ms(); int i,j=0;
+  for (i=0;i<g_rb_n;i++) if (now-g_rb_t[i] < 1000) g_rb_t[j++]=g_rb_t[i];
+  g_rb_n=j; if (g_rb_n>=REACT_MAX_S) return 0; g_rb_t[g_rb_n++]=now; return 1; }
+static int g_react_n=0; static long g_react_ms=0, g_react_rec=0;   /* count, cost per re-assert, capture->re-assert */
 static int lockfd=-1, pclockfd=-1, ratefd=-1;   /* lockfd = NAV channel, pclockfd = PC channel, ratefd = per-frame rate lock */
 /* cross-process state = the newest of ours and the file's (two senders may run at once on different channels) */
 static void rate_load(void){ if (dry) return; FILE *f=fopen(P_RATE,"r"); if (!f) return;
@@ -662,11 +714,12 @@ static int tx(uint16_t id, const uint8_t d[8], const char *what, int need_il){
   if (!id_allowed(id)){ logf_("REFUSED id=0x%03X [%s] %s: ID NOT IN HARD-CODED ALLOWLIST " ALLOWED_TXT "%s",id,hx,what,
                                   (id==0x0C7||id==0x4ED)?" (Ioniq 5 preconditioning IDs are not approved)":""); return 3; }
   if (!payload_ok(id,d,&why)){ logf_("REFUSED id=0x%03X [%s] %s: %s",id,hx,what,why); return 8; }
-  if (g_follow && !(id==ID_NAV||id==ID_BAR||id==ID_DEST||id==ID_PCST||id==ID_PCDT)){ logf_("REFUSED id=0x%03X [%s] %s: nav-follow may only send 0x115/0x123/0x1E7 (+TP 0x49B) and the Maps precond relay 0x227/0x558",id,hx,what); return 3; }
+  if (g_follow && !(id==ID_NAV||id==ID_BAR||id==ID_DEST||id==ID_PCST||id==ID_PCDT||id==ID_LIST)){ logf_("REFUSED id=0x%03X [%s] %s: nav-follow may only send 0x115/0x123/0x1E7 (+TP 0x49B), the Maps precond relay 0x227/0x558 and the 3D-High TBT list 0x63E",id,hx,what); return 3; }
   il_t il; interlock(&il); snprintf(il_last,sizeof il_last,"%s",il.why);
-  if ((id==ID_CLUSTER||id==ID_ICON) && il.fresh && !il.fam2d && !il.car3d){ logf_("REFUSED id=0x%03X [%s] %s: Ioniq 5 test ID: needs a 3D-High car and both opt-ins (TRY_UNTESTED=1 + TRY_3D_CAN=1)",id,hx,what); write_status(il.why); return 3; }
-  if ((id==ID_CLUSTER||id==ID_ICON) && il.fam2d){ logf_("REFUSED id=0x%03X [%s] %s: Ioniq 5 test ID on an Inster (CARFAM 2D): 0x4E8 is the Inster's live radio-text ID, 0x4CC unknown here",id,hx,what); write_status(il.why); return 3; }
-  if (g_follow){ aanav_t n; char fw[400]; int pcid = id==ID_PCST||id==ID_PCDT; int fo = pcid ? pc_follow_ok(&n,fw,sizeof fw) : follow_ok(&n,fw,sizeof fw);
+  if ((id==ID_CLUSTER||id==ID_ICON||id==ID_LIST) && il.fresh && !il.fam2d && !il.car3d){ logf_("REFUSED id=0x%03X [%s] %s: 3D-High-only ID: needs a 3D-High car and both opt-ins (TRY_UNTESTED=1 + TRY_3D_CAN=1)",id,hx,what); write_status(il.why); return 3; }
+  if ((id==ID_CLUSTER||id==ID_ICON||id==ID_LIST) && il.fam2d){ logf_("REFUSED id=0x%03X [%s] %s: 3D-High-only ID on an Inster (CARFAM 2D): 0x4E8 is the Inster's live radio-text ID, 0x4CC/0x63E unknown here",id,hx,what); write_status(il.why); return 3; }
+  if (g_follow){ aanav_t n; char fw[400]; int pcid = (id==ID_PCST||id==ID_PCDT) && !g_rs;   /* g_rs: nav-follow's route state, nav interlock */
+    int fo = pcid ? pc_follow_ok(&n,fw,sizeof fw) : follow_ok(&n,fw,sizeof fw);
     if (need_il && !fo){ logf_("REFUSED id=0x%03X [%s] %s: %s interlock: %s",id,hx,what,pcid?"PRECOND-RELAY":"NAV-FOLLOW",fw); write_status(fw); return 4; }
     snprintf(g_follow_why,sizeof g_follow_why,"%s%s",need_il?"":"[exempt clear] ",fw); snprintf(il.why,sizeof il.why,"%s",g_follow_why); }
   else if (g_ptimer){
@@ -682,6 +735,14 @@ static int tx(uint16_t id, const uint8_t d[8], const char *what, int need_il){
     if (!wid){ logf_("REFUSED id=0x%03X [%s] %s: no 3D-High translation for this ID",id,hx,what); return 3; }
     snprintf(hx,sizeof hx,"%02X %02X %02X %02X %02X %02X %02X %02X",w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]);
     logf_("3D-THEORY 0x%03X -> 0x%03X [%s] (AppNavi canDBGen>=2 layout; untested)",id,wid,hx); }
+  /* nav-follow's route state may put exactly AppNavi's two 0x0C7 frames on the wire and nothing else: 3D-High only
+     (never tried as 0x227 on a 2D car), and only ff 00 00 20 .. (route active, no station) / ff 00 00 00 .. (no route).
+     0x0C7 is also the 3D-High battery-conditioning status; any other status/connector from this path is refused. */
+  if (g_rs){ static const uint8_t RS_ON[8]={0xFF,0,0,0x20,0,0,0,0}, RS_OFF[8]={0xFF,0,0,0,0,0,0,0};
+    if (!il.car3d || wid!=0x0C7 || (memcmp(w,RS_ON,8) && memcmp(w,RS_OFF,8))){
+      logf_("REFUSED id=0x%03X [%s] %s: route state is 3D-High 0x0C7 ff 00 00 20/00 00 00 00 00 only",id,hx,what); return 3; } }
+  /* what we put on THIS wire ID (also in dry-run, so the overwrite logic can be tested): recorded before the call */
+  { int k=w3d_k(wid); if (k>=0 && wid!=id){ memcpy(g_w3d[k],w,8); g_w3dv[k]=1; w3d_remember(k,w); } }
   uint8_t ay[11]={(uint8_t)(wid>>8),(uint8_t)wid,0x08,w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]};
   long t=mono_ms(); last_any=t; if (id==ID_CLUSTER) last_disp[0]=t; if (id==ID_ICON) last_disp[1]=t;
   rate_commit();
@@ -890,13 +951,26 @@ static int ptimer_active(void){ const char *f = dry ? getenv("NDG_PTPID") : P_PT
 static const char *pcwant_path(void){ return dry ? getenv("NDG_PCWANT") : P_PCWANT; }
 static const char *pchand_path(void){ return dry ? getenv("NDG_PCHAND") : P_PCHAND; }
 /* the only exempt frames of nav-follow: the fixed approved clear (0x115 08..F0 x2 + bar 0) */
+/* ROUTE STATE (AppNavi's own frame, see g_rs): 1 = a route is active (3D-High 0x0C7 ff 00 00 20 00 00 00 00, 2D 0x227
+   status 1), 0 = no route (ff 00 00 00 ..). Without it a 3D-High cluster sees "no route" and never draws our arrow:
+   the built-in nav sends it at route start (2026-12-12 capture, session -065102). */
+static int rs_frame(int on, const char *what, int need_il){
+  static int refused = 0;                   /* policy refusal (not a 3D-High car): never retried by this process */
+  if (refused) return 3;
+  uint8_t d[8]={0xFF,0,0,0,0,0,0,0}; d[3]=(uint8_t)(on?1:0);
+  g_rs=1; int r=tx(ID_PCST,d,what,need_il); g_rs=0;
+  if (r==3) refused=1;
+  if (!r) g_rs_on=on;                       /* the ACTIVE frame is standing -> we owe the cancel */
+  return r; }
 static void follow_clear(const char *why){
   char w[160];
   snprintf(w,sizeof w,"nav-follow CLEAR 1/2 (%s)",why); tx(ID_NAV,NAV_CLEAR,w,0);
   tx(ID_BAR,BAR_IDLE,"nav-follow bar idle (AppNavi idle frame)",0);
   tx(ID_NAV,NAV_CLEAR,"nav-follow CLEAR 2/2",0);
   tx(ID_DEST,DEST_INVALID,"nav-follow destination cleared (0x1E7 invalid, AppNavi end of route)",0);
-  tx_tp(TP_DEST_EMPTY,4,"nav-follow destination name cleared (empty F4)",0); }
+  tx_tp(TP_DEST_EMPTY,4,"nav-follow destination name cleared (empty F4)",0);
+  if (g_rs_on) rs_frame(0,"nav-follow route state cleared (0x0C7/0x227 status 0, as AppNavi end of route)",0);
+  if (g_list_on && !tx(ID_LIST,LIST_CLEAR,"nav-follow TBT list cleared (0x63E all-FF, AppNavi end of route)",0)) g_list_on=0; }
 static void pc_st(uint8_t d[8], int st, int cn);
 static void pc_dt(uint8_t d[8], unsigned D, unsigned T);
 /* ---- Maps -> preconditioning relay state (one per nav-follow process) */
@@ -959,11 +1033,13 @@ static int pc_relay_step(int lockheld){
 static int nav_follow(int for_s){
   g_follow=1;
   if (!dry){ FILE *f=fopen(P_FOLLOWPID,"w"); if (f){ fprintf(f,"%d\n",(int)getpid()); fclose(f); } }
-  logf_("nav-follow: START (AA turn-by-turn -> cluster; IDs 0x115/0x123/0x1E7 + TP 0x49B only; <= 2 Hz per ID; clear on stop%s)",
+  logf_("nav-follow: START (AA turn-by-turn -> cluster; IDs 0x115/0x123/0x1E7 + TP 0x49B, route state 0x227->0x0C7; <= 2 Hz per ID; clear on stop%s)",
         for_s>0?"":"; runs until SIGTERM");
   long t0=mono_ms(), t115=-100000, t1E7=-100000, tst=-100000, tdn=-100000; int showing=0, sent=0, lockheld=0, pcheld=0, textoff=0;
   uint8_t l115[8]={0}, l123[8]={0}, l1E7[8]={0}; char lst[100]="", ldn[100]="", lastwhy[400]="";
   long w115=0, w1E7=0; int over_log=0;                  /* wall time of our last 0x115 / 0x1E7; overwrite log budget */
+  long t_rs=-100000;                                    /* last time we sent the route state (0x0C7) */
+  uint8_t l63e[8]={0};                                  /* last 0x63E TBT-list frame we sent */
   smooth_t sm; memset(&sm,0,sizeof sm); long t_arrow=-100000, tstat=-100000; int arrow_up=0, holdlog=0, destlog=0;
   char lsum[200]=""; int pcbusy=0;
   while (!g_stop && (for_s<=0 || mono_ms()-t0 < for_s*1000L)){
@@ -981,6 +1057,15 @@ static int nav_follow(int for_s){
              sleep_ms(500-(mono_ms()-cyc)); continue; } }
     if (ok){
       if (strncmp(lastwhy,"GO",2)){ logf_("nav-follow: GO - %s",why); snprintf(lastwhy,sizeof lastwhy,"GO"); textoff=0; destlog=0; }
+      /* ROUTE STATE before the first arrow of this guidance: AppNavi sends 0x0C7 (status 1) at route start and the
+         3D-High cluster treats the following TBT frames as belonging to a route only then. Re-asserted every 30 s in
+         case it was missed (cluster asleep / another app's cancel). Skipped while the precond relay holds its own
+         status-2 frame (AA_PRECOND), and off with AA_TBT_ROUTE_STATE=0. */
+      if (setting_int("AA_TBT_ROUTE_STATE",1)==1 && !pc_on && (!g_rs_on || cyc-t_rs>=RS_REASSERT_MS)){
+        char wr[200]; int re = g_rs_on;
+        snprintf(wr,sizeof wr,"nav-follow route state %s (0x0C7 status 1 = route active, no station; as AppNavi at route start)",
+                 re?"re-assert":"ACTIVE");
+        if (!rs_frame(1,wr,1)) t_rs=cyc; }
       int rb_on = setting_int("AA_TBT_ROUNDABOUT",1)!=0;
       long refresh_ms = (long)setting_int("AA_TBT_REFRESH_S",2)*1000; /* : 2 s keep-alive (AppNavi overwrites) */ if (refresh_ms>60000) refresh_ms=60000;
       arrow_t ar; int has = aa_arrow(&n,rb_on,&ar) && n.dist>=0;
@@ -1019,8 +1104,9 @@ static int nav_follow(int for_s){
       int changed = !showing || memcmp(f115,l115,8) || memcmp(f123,l123,8);
       /* another app (AppNavi) sent its own 0x115 / 0x123 after ours and it differs: the cluster shows theirs -> re-send ours */
       int over=0; { uint8_t hb[8]; long hm;
-        if (showing && hu_last("15",hb,&hm) && hm > w115+50 && memcmp(hb,l115,8)) over=0x115;
-        else if (showing && hu_last("23",hb,&hm) && hm > w115+50 && memcmp(hb,l123,8)) over=0x123;
+        (void)hm;
+        if (showing && hu_over(0x115,l115,w115,hb)) over=0x115;
+        else if (showing && hu_over(0x123,l123,w115,hb)) over=0x123;
         if (over && over_log < 200){ over_log++; logf_("nav-follow: another app sent 0x%03X [%02X %02X %02X %02X %02X %02X %02X %02X] over ours - re-sending ours",
                                                        over,hb[0],hb[1],hb[2],hb[3],hb[4],hb[5],hb[6],hb[7]); } }
       if (changed || over || (refresh_ms>0 && cyc-t115>=refresh_ms)){
@@ -1028,13 +1114,22 @@ static int nav_follow(int for_s){
         if (r==4){ sleep_ms(500-(mono_ms()-cyc)); continue; }        /* interlock changed under us: next cycle decides */
         if (!r) r=tx(ID_BAR,f123,"nav-follow bar",1);
         if (!r){ memcpy(l115,f115,8); memcpy(l123,f123,8); t115=cyc; w115=wall_ms(); showing=1; sent=1; snprintf(g_state,sizeof g_state,"following: %.80s",w); } }
+      /* 3D-High TBT list (0x63E, HUD experiment): AppNavi sends four little-endian 16-bit distances plus flags, the
+         next manoeuvre's distance counting down in metres, and an all-FF clear at the end of the route. Hypothesis:
+         the HUD's nav panel may need the list, not only the arrow (the cluster draws ours without it). AA_TBT_LIST=1. */
+      if (setting_int("AA_TBT_LIST",0)==1 && n.dist>=0){
+        unsigned dm = (unsigned)(n.dist>65535?65535:n.dist);
+        uint8_t fl[8]={0x00,0x00,(uint8_t)(dm&0xFF),(uint8_t)(dm>>8),0xAA,0x00,0x01,0x00};
+        if (memcmp(fl,l63e,8)){ char wl[140];
+          snprintf(wl,sizeof wl,"nav-follow TBT list 0x63E (next %u m; AppNavi 3gen list shape)",dm);
+          if (!tx(ID_LIST,fl,wl,1)){ memcpy(l63e,fl,8); g_list_on=1; } } }
       if (showing && n.dest_m>=0 && (n.eta_hh>=0 || n.eta_s>=0)){
         int hh=n.eta_hh, mm=n.eta_mm;
         if (hh<0){ time_t t=(time_t)(wall_ms()/1000+n.eta_s); struct tm tm; localtime_r(&t,&tm); hh=tm.tm_hour; mm=tm.tm_min; }
         uint8_t fd[8]; dest_frame_hm((unsigned long)n.dest_m,hh,mm,fd);
         int remain = setting_int("AA_TBT_ETA",2)==2 && n.eta_s>=0 && n.eta_s<100*3600L;   /* AppNavi on this car: remaining time */
         if (remain){ fd[1]=(uint8_t)(n.eta_s/3600); fd[2]=(uint8_t)((n.eta_s%3600)/60); fd[6]=0x0A; }
-        int over7=0; { uint8_t hb[8]; long hm; if (hu_last("e7",hb,&hm) && hm > w1E7+50 && memcmp(hb,l1E7,8) && l1E7[0]) over7=1; }
+        int over7=0; { uint8_t hb[8]; long hm; (void)hm; if (l1E7[0] && hu_over(0x1E7,l1E7,w1E7,hb)) over7=1; }
         if (memcmp(fd,l1E7,8) || over7 || (refresh_ms>0 && cyc-t1E7>=(refresh_ms>3000?refresh_ms:3000))){ char wd[120];
           if (remain) snprintf(wd,sizeof wd,"nav-follow destination %ld m, %d:%02d to go (remaining-time mode, as AppNavi)",n.dest_m,fd[1],fd[2]);
           else snprintf(wd,sizeof wd,"nav-follow destination %ld m ETA %02d:%02d",n.dest_m,hh,mm);
@@ -1063,19 +1158,37 @@ static int nav_follow(int for_s){
       if (strcmp(lastwhy,wk) || showing){ logf_("nav-follow: %s%s",showing?"STOP -> CLEAR: ":"idle, nothing sent: ",why); snprintf(lastwhy,sizeof lastwhy,"%s",wk);
                                  snprintf(g_state,sizeof g_state,"nav-follow idle"); write_status(why); }
       snprintf(g_fstate,sizeof g_fstate,"idle"); snprintf(g_fsum,sizeof g_fsum,"waiting: %s",!n.ok_rec?"no phone record (Android Auto not connected?)":!n.active?"no guidance in Maps":setting_on()?"car / record check failed":"switched off");
-      if (showing){ follow_clear("interlock lost"); showing=0; lst[0]=ldn[0]=0; memset(l1E7,0,8); }
+      if (showing || g_rs_on){ follow_clear("interlock lost"); showing=0; lst[0]=ldn[0]=0; memset(l1E7,0,8); }
       arrow_up=0; sm.have=0;
       if (lockheld){ lock_release(); lockheld=0; } }
     if (g_pcsum[0] && !strstr(g_fsum,"manual timer")){ size_t l=strlen(g_fsum); snprintf(g_fsum+l,sizeof g_fsum-l," · %s",g_pcsum); }
     if (strcmp(lsum,g_fsum) || cyc-tstat>=2000){ snprintf(lsum,sizeof lsum,"%s",g_fsum); tstat=cyc; write_status(g_follow_why); }   /* hub heartbeat */
-    sleep_ms(500-(mono_ms()-cyc)); }
-  if (showing){ logf_("nav-follow: %s -> CLEAR",g_stop?"signal":"time limit"); follow_clear(g_stop?"SIGTERM":"end"); }
+    /* Between cycles: the cluster shows the LAST frame it got, so another app's frame (AppNavi's no-route 0x4CC type 08
+       "compass", its invalid 0x4E8) blanks our arrow until we send again. The record/CAN work above stays on a 500 ms
+       cycle; here only the capture files are polled (every 100 ms) and ours is re-asserted the moment ours was replaced.
+       Recovery = capture latency + <= 100 ms + the D-Bus call; was up to 500 ms (cycle) + a wasted slot each time a
+       delayed copy of our own frame raised a false alarm. */
+    { long left = 500-(mono_ms()-cyc); uint8_t hb[8];
+      while (left > 30 && !g_stop){
+        sleep_ms(left>50?50:left); left -= 50;
+        if (!showing) break;
+        if ((hu_over(0x115,l115,w115,hb) || hu_over(0x123,l123,w115,hb)) && react_ok()){
+          g_react_n++; long t0=mono_ms(); g_fast=1;
+          if (!tx(ID_NAV,l115,"nav-follow RE-ASSERT: another app's frame replaced ours on the cluster",1)){
+            tx(ID_BAR,l123,"nav-follow RE-ASSERT bar",1); w115=wall_ms(); t115=mono_ms(); g_react_ms+=mono_ms()-t0; g_react_rec+=wall_ms()-g_over_hm; }
+          g_fast=0; }
+        else if (l1E7[0] && hu_over(0x1E7,l1E7,w1E7,hb) && react_ok()){
+          g_react_n++; long t0=mono_ms(); g_fast=1;
+          if (!tx(ID_DEST,l1E7,"nav-follow RE-ASSERT destination: another app's frame replaced ours",1)){ w1E7=wall_ms(); g_react_ms+=mono_ms()-t0; g_react_rec+=wall_ms()-g_over_hm; }
+          g_fast=0; } } } }
+  if (showing || g_rs_on){ logf_("nav-follow: %s -> CLEAR",g_stop?"signal":"time limit"); follow_clear(g_stop?"SIGTERM":"end"); }
   snprintf(g_fstate,sizeof g_fstate,"idle"); snprintf(g_fsum,sizeof g_fsum,"follower stopped");
   if (pc_on){ if (!pcheld && pclock_try()) pcheld=1; pc_relay_cancel(g_stop?"SIGTERM":"time limit"); }
   if (lockheld) lock_release();
   if (pcheld) pclock_release();
   { const char *wf=pcwant_path(); if (wf) unlink(wf); }
   if (!dry) unlink(P_FOLLOWPID);
+  if (g_react_n || over_log) logf_("nav-follow: overwrites by another app: %d flagged, %d re-asserted (reactive, mean cost %ld ms; capture->re-assert mean %ld ms)",over_log,g_react_n,g_react_n?g_react_ms/g_react_n:0,g_react_n?g_react_rec/g_react_n:0);
   logf_("nav-follow: END (%s)",sent?"guidance was shown":"nothing was sent");
   if (pc_ldt>=0) sent=1;
   snprintf(g_state,sizeof g_state,"idle"); write_status(g_follow_why);
