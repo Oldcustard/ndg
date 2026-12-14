@@ -348,7 +348,7 @@ static int read_soc_can(void)
     if (!strstr(buf, "\"SOC_OK\":1")) return -1;
     char *q = strstr(buf, "\"SOC\":"); if (!q) return -1;
     double v = atof(q + 6); if (v < 0 || v > 100) return -1;
-    return (int)(v + 0.5);
+    return (int)v;      /* floor: the CAN value has 0.5 % resolution and the car's cluster truncates (79.5 % -> 79 %) */
 }
 /* : the pack size from the car's own BMS (2D 0x56D CR_Bms_EvEnergyCapa, Wh) when ndg_canrx has it. Used unless
  * EV_AA_CAPACITY_WH was set explicitly. Plausible range only (10..150 kWh). */

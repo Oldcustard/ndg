@@ -81,6 +81,8 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <fcntl.h>
+#include <libgen.h>
 #include <dirent.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -480,7 +482,13 @@ static void decode(int ifi, uint32_t id, int eff, const uint8_t *d, int len){
      * same bits). 2 = conditioning mode on -> PCST 2 like the Inster's "armed". */
     if (len >= 6){ unsigned m = B(5)>>6; put(PCST, m == 2 ? 2 : 0, "3DH:25D"); } return;
   case 0x2AD: if (len >= 2) put(PCIND, (B(1)>>4)&3, "3DH:2AD"); return;      /* THEORY: EVBattCondIndSta d1 b4-5 (Fidel10: 0x15 active) */
-  case 0x2FC: case 0xBC2FA02: if (B(7) <= 200) put(SOC, B(7)*0.5, "3DH:2FC"); return;  /* xEV_SocDis */
+  case 0x2FC: case 0xBC2FA02: if (B(7) && B(7) <= 200) put(SOC, B(7)*0.5, "3DH:2FC"); return;  /* xEV_SocDis */
+  /* SoC, 0.5 %/bit: the 29-bit form is on can1 at ~5 Hz for the whole drive, while 0x2FC (above) is change-driven
+     and often absent for a whole drive (2026-12-14: 0 frames in 3.25 min -> Maps got the 50 % fallback).
+     Verified against the car's own display: 79.5 % on 2026-12-14 (cluster showed 79 %), and on 2026-12-12 it changes
+     to the same value within 100 ms of every 0x0BC2FA02 (display SoC) change. It reads 0 for ~0.4 s at bus events
+     (2026-12-12 at 385 s and 544 s): 0 is rejected on both SoC IDs, or Maps would be told the pack is empty. */
+  case 0xC832001: if (B(7) && B(7) <= 200) put(SOC, B(7)*0.5, "3DH:321"); return;
   case 0x2B7: case 0xAC2B502: put(DTE, (B(1)&7)*256 + B(0), "3DH:2B7"); return;      /* VCU_DteBaseVal */
   case 0x316: case 0xC431501: put(DTEC, (B(4)&0x3f)*16 + (B(3)>>4), "3DH:316"); return; /* CLU_EVDTEDisp */
   case 0x227: case 0x8822502: if (fam != 2) return;                          /* 2D: 0x227 = HU precond TX */
@@ -653,7 +661,11 @@ static void rec_open_part(const char *why){
   rec=fopen(p,"a"); rec_partbytes=0;
   if (!rec){ snprintf(recerr,sizeof recerr,"open failed (stick gone/RO?)"); return; }
   fseek(rec,0,SEEK_END); rec_partbytes=ftell(rec); if (rec_partbytes<0) rec_partbytes=0;
-  fprintf(rec,"# ndg_canrx recording part %d %s epoch=%ld t_ms=%ld (t_ms since start, bus, id, dlc, bytes)\n",rec_part,why,(long)time(NULL),now_ms()-rec_t0); }
+  fprintf(rec,"# ndg_canrx recording part %d %s epoch=%ld t_ms=%ld (t_ms since start, bus, id, dlc, bytes)\n",rec_part,why,(long)time(NULL),now_ms()-rec_t0);
+  /* commit the new file's directory entry now: on 2026-12-14 a whole drive's recording (12008 frames logged) was
+     missing from the stick afterwards - its FAT directory entry was never written before power-off */
+  fflush(rec); fsync(fileno(rec));
+  { char dc[420]; snprintf(dc,sizeof dc,"%s",p); int dfd=open(dirname(dc),O_RDONLY); if (dfd>=0){ fsync(dfd); close(dfd); } } }
 static void rec_free(void){
   if (!recpath[0] || now_ms()-rec_free_t < 10000) return; rec_free_t=now_ms();
   char dir[400]; snprintf(dir,sizeof dir,"%s",recpath); char *sl=strrchr(dir,'/'); if (sl) *sl=0;
@@ -674,6 +686,7 @@ static void rec_tick(void){
   if (recpath[0] && !strcmp(want,recpath) && rec_active) {                             /* running or paused */
     if (pz && !rec_paused){ rec_close("PAUSED (hub)"); rec_paused=1; return; }
     if (!pz && rec_paused){ rec_paused=0; recerr[0]=0; rec_open_part("RESUMED (hub)"); return; }
+    { static long t_sync; if (rec && now_ms()-t_sync >= 10000){ t_sync=now_ms(); fflush(rec); fsync(fileno(rec)); } }   /* <= 10 s lost at power-off */
     if (rec){ fflush(rec); if (ferror(rec)){ snprintf(recerr,sizeof recerr,"write error (stick removed?)"); fclose(rec); rec=NULL; } }
     rec_free(); rec_rate();
     return; }
