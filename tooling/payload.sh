@@ -197,6 +197,23 @@ fi
 # >>> mod:android-auto
 _d=$(setv AA_DPI); case "$_d" in ''|*[!0-9]*) _d=240;; esac   # 120-320 (AA page); 240 = factory, no patch
 if [ "$_d" -ge 100 ] && [ "$_d" -le 400 ] && [ "$_d" != 240 ]; then echo "$_d" > /tmp/.ndg_aa_dpi; else rm -f /tmp/.ndg_aa_dpi; fi
+# Wireless Android Auto EARLY (AA_WIRELESS_AUTO=1): started here, before the hub / car detection / CAN decoder, so the
+# phone can connect ~1 min sooner (on the IONIQ 6 it was ready only at uptime ~120 s when started after them).
+# Only the Wi-Fi chip check is needed first; a head unit with no wlan0 and pcb_version 11/12 is left to the later block.
+_AAW_EARLY=0
+if [ "$SUBRUN" != 1 ] && [ "$(setv AA_WIRELESS_AUTO)" = 1 ] && [ -f "$CODE/modules/android-auto/wireless-start.sh" ]; then
+  _pcb0=$(tr -cd '0-9' < /sys/module/micom/parameters/pcb_version 2>/dev/null | head -c 4)
+  if [ -d /sys/class/net/wlan0 ] || { [ "$_pcb0" != 11 ] && [ "$_pcb0" != 12 ]; }; then
+    _pf="$HERE/.ndg_aa_psk"; _psk=$(tr -cd 'A-Za-z0-9' 2>/dev/null < "$_pf" | head -c 32)
+    if [ ${#_psk} -lt 12 ]; then _psk=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 16); [ ${#_psk} -ge 12 ] && printf '%s\n' "$_psk" > "$_pf"; fi
+    [ ${#_psk} -ge 12 ] && export PJ_PSK="$_psk"
+    [ -f "$CODE/modules/android-auto/_aa_session_watch.sh" ] && { ( sh "$CODE/modules/android-auto/_aa_session_watch.sh" "$HERE" ) </dev/null >/dev/null 2>&1 & }
+    ( NDG_AA_PROBE=0 PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
+    _AAW_EARLY=1
+    echo "AA_WIRELESS_AUTO=1: wireless Android Auto started EARLY (before the hub; waits for the projection app + the phone)" >>"$L"
+    stamp "wireless AA launched early (background)"
+  fi
+fi
 # <<< mod:android-auto
 
 # ============================================================ 2. HUB (deadline: before Settings is first opened)
@@ -355,16 +372,29 @@ if [ -x "$W/ndg_canrx" ]; then
 else echo "CAN decoder: bin/ndg_canrx missing" >>"$L"; fi
 # <<< mod:can-rx
 # >>> mod:can-tx
-rm -f /tmp/.ndg_cantx.logpath   # every plug: a new CAN TX log in this plug's folder
+# every plug: a new CAN TX log in this plug's folder - unless the wireless helper already started the follower
+# (wireless.sh S2b, before ListenSPP): that one owns this plug's log, and clearing the marker would split it if it
+# is ever restarted by a tap.
+_fp=$(cat /tmp/.ndg_cantx.follow.pid 2>/dev/null)
+case "$(tr '\0' ' ' < /proc/$_fp/cmdline 2>/dev/null)" in *CANService*nav-follow*) :;; *) rm -f /tmp/.ndg_cantx.logpath;; esac
 # <<< mod:can-tx
 
 # ============================================================ 5. ANDROID AUTO ARMING (deadline: before the phone connects)
 # The phone reads services / density once per connection, so the AppProjection patches go in as early as possible.
+# The wireless helper may already have armed them before ListenSPP (wireless.sh S2b, the only point guaranteed to
+# beat the phone since the at-plug early AA start): /tmp/.ndg_aa_shims_early = "ok pid=<AppProjection> <module> rc=0".
+# Same pid = still the same process, so launching again would only re-arm and log "a phone is ALREADY projecting".
+_aa_early(){ sed -n "s/^ok pid=\([0-9]*\) .*/\1/p" /tmp/.ndg_aa_shims_early 2>/dev/null | head -n 1; }
+_aa_early_ok(){ _e=$(_aa_early); [ -n "$_e" ] && [ "$_e" = "$(pidof AppProjection 2>/dev/null | head -n 1)" ] && grep -q "$1 rc=0" /tmp/.ndg_aa_shims_early 2>/dev/null; }
 # >>> mod:ev-model
 if [ "$(setv AA_EV_MODEL)" = 1 ]; then
   if [ "$EVOK" = 1 ]; then
+    if _aa_early_ok ev-model; then
+      echo "EV model: already armed before the phone connected by the wireless helper (S2b, AppProjection pid $(_aa_early)) - not launching again" >>"$L"; stamp "EV model already armed (S2b)"
+    else
     ( EV_AA_WAIT=240 EV_AA_WATCH=900 sh "$CODE/modules/ev-model/arm.sh" ) >/dev/null 2>&1 </dev/null &
     echo "EV model: launched in background (waits <=240 s for AppProjection)" >>"$L"; stamp "EV model launched (background)"
+    fi
   else echo "EV model: REFUSED - car is $([ "$INSTER" = 0 ] && echo "not an Inster (type $_ct)" || echo "of unknown type (start the car with the stick in)"); its range model is the Inster's" >>"$L"; fi
 fi
 # <<< mod:ev-model
@@ -374,23 +404,36 @@ fi
 # Unplug: the watchdog SIGTERMs CANService -> it clears the cluster and exits.
 _pc=$(setv AA_PRECOND)
 if [ "$(setv AA_CLUSTER_TBT)" = 1 ] || [ "$_pc" = 1 ] || [ "$_pc" = 2 ]; then
+  if _aa_early_ok aa-cluster-tbt; then
+    echo "AA_CLUSTER_TBT=$(setv AA_CLUSTER_TBT) AA_PRECOND=${_pc:-0}: already armed before the phone connected by the wireless helper (S2b, AppProjection pid $(_aa_early)) - not launching again" >>"$L"
+  else
   ( AA_NAV_WAIT=240 sh "$CODE/modules/aa-cluster-tbt/arm.sh" ) >/dev/null 2>&1 </dev/null &
   echo "AA_CLUSTER_TBT=$(setv AA_CLUSTER_TBT) AA_PRECOND=${_pc:-0}: launched in background (nav receiver -> AppProjection, CANService follower)" >>"$L"
+  fi
 fi
 # <<< mod:aa-cluster-tbt
 # >>> mod:android-auto
 # Wireless AA hotspot password: per stick, random, kept on the stick (.ndg_aa_psk). The phone gets it over Bluetooth at
 # every connection, so it never has to be typed. Exported, so every later start (hub taps via the runner) uses it.
+if [ "${_AAW_EARLY:-0}" != 1 ]; then
 _pf="$HERE/.ndg_aa_psk"; _psk=$(tr -cd 'A-Za-z0-9' 2>/dev/null < "$_pf" | head -c 32)
 if [ ${#_psk} -lt 12 ]; then _psk=$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 16); [ ${#_psk} -ge 12 ] && printf '%s\n' "$_psk" > "$_pf"; fi
 [ ${#_psk} -ge 12 ] && export PJ_PSK="$_psk"
 # session watcher (wired / wireless / none -> /tmp/.ndg_aa_session) for the Android Auto page and re-arming
 [ -f "$CODE/modules/android-auto/_aa_session_watch.sh" ] && { ( sh "$CODE/modules/android-auto/_aa_session_watch.sh" "$HERE" ) </dev/null >/dev/null 2>&1 & }
+fi   # not started early
 # wireless Android Auto at plug (AA_WIRELESS_AUTO=1). 77 waits for AppProjection itself and keeps ONE instance.
 AAEARLY=0; [ "$(setv AA_WIRELESS_AUTO)" = 1 ] && AAEARLY=1
 if [ "$AAEARLY" = 1 ] && [ "$WIFI_HW" = 0 ]; then AAEARLY=0; echo "AA_WIRELESS_AUTO=1 ignored: this head unit has no Wi-Fi chip (pcb_version ${_pcb:-?})" >>"$L"; fi
-if [ "$AAEARLY" = 1 ]; then
-  ( PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
+# The early start can still die (it used to give up outright when AppProjection was restarting). Do not trust the flag:
+# check that its process is alive, else start it here instead - a late AA is better than none.
+_aa_early_alive(){ _p=$(cat /tmp/.ndg_aa76.pid 2>/dev/null); [ -n "$_p" ] && [ -d "/proc/$_p" ] \
+  && tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null | grep -q 'android-auto/wireless'; }
+if [ "$AAEARLY" = 1 ] && [ "${_AAW_EARLY:-0}" = 1 ] && _aa_early_alive; then
+  echo "AA_WIRELESS_AUTO=1: already started early (pid $(cat /tmp/.ndg_aa76.pid 2>/dev/null), WIFI_HW=$WIFI_HW)" >>"$L"
+elif [ "$AAEARLY" = 1 ]; then
+  [ "${_AAW_EARLY:-0}" = 1 ] && echo "AA_WIRELESS_AUTO=1: the early start is gone - starting wireless Android Auto here instead" >>"$L"
+  ( NDG_AA_PROBE=0 PJ_WAIT=86400 AA_WAIT_APP=180 sh "$CODE/modules/android-auto/wireless-start.sh" ) >/dev/null 2>&1 </dev/null &
   echo "AA_WIRELESS_AUTO=1: wireless Android Auto started at plug (waits for the projection app + the phone; Stop / Revert / reboot = stop)" >>"$L"
   stamp "wireless AA launched (background)"
 else
