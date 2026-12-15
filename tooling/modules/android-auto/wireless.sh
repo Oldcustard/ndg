@@ -87,7 +87,8 @@ mark(){ echo "### $*" >>"$L"; printf '%s %s\n' "$(ts)" "$*" > /tmp/.ndg_aa_statu
 wait_app(){ _lim=${1:-0}; _w=0; _prev=""; _stab=0; [ "$_lim" -gt 0 ] 2>/dev/null && _stab=${AA_APP_STABLE:-4}
   while :; do
     P=$(pidof1 AppProjection)
-    [ -f "$STOPF" ] && { mark "stop requested while waiting for AppProjection"; finish 0; }
+    # the AP may already be up (S4 runs before this wait in full mode): tear it down, or it outlives us until a reboot
+    [ -f "$STOPF" ] && { mark "stop requested while waiting for AppProjection"; [ "$MODE" = full ] && teardown stop-while-waiting; finish 0; }
     if [ -n "$P" ] && [ "$P" = "$_prev" ]; then [ "$_w" -gt 0 ] && mark "AppProjection stable at pid $P after ${_w}s"; return 0; fi
     _prev="$P"
     if [ -z "$P" ] && [ "$_w" -ge "$_lim" ]; then mark "REFUSED: AppProjection not running (waited ${_w}s)"; return 1; fi
@@ -197,7 +198,11 @@ mark "S4 wpa_supplicant cleared @ $(cut -d' ' -f1 /proc/uptime)"
 [ -d "/sys/class/net/$W0" ] || { grep -qi bcmdhd /proc/modules 2>/dev/null || run 15 modprobe bcmdhd; _w=0
   while [ ! -d "/sys/class/net/$W0" ] && [ $_w -lt 30 ]; do sleep 1; _w=$((_w+1)); done; mark "S4 $W0 present after ${_w}s (early boot)"; }
 run 5 ip link set "$W0" down
-command -v wl >/dev/null 2>&1 && { run 4 wl -i "$W0" country PT; run 4 wl -i "$W0" chanspec "${CH}/20"; }
+# Regulatory country for the AP radio: AA_AP_COUNTRY=<2 letters> in ndg-settings.conf (e.g. AU, GB, DE); PT is the
+# upstream default and stays the default. Channel 149 must be allowed in that country.
+APC=$(sed -n 's/^AA_AP_COUNTRY=\([A-Za-z][A-Za-z]\)[^A-Za-z]*$/\1/p;s/^AA_AP_COUNTRY=\([A-Za-z][A-Za-z]\)[[:space:]]*#.*$/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1 | tr 'a-z' 'A-Z')
+APC=${AA_AP_COUNTRY:-${APC:-PT}}; case "$APC" in [A-Z][A-Z]) ;; *) APC=PT;; esac
+command -v wl >/dev/null 2>&1 && { run 4 wl -i "$W0" country "$APC"; run 4 wl -i "$W0" chanspec "${CH}/20"; }
 run 4 iw dev "$W0" set type __ap; run 4 ip link set "$W0" up
 ip addr flush dev "$W0" 2>/dev/null; run 4 ip addr add "$IP/24" dev "$W0"
 BSSID=$(tr 'A-F' 'a-f' < /sys/class/net/$W0/address 2>/dev/null)
@@ -236,7 +241,9 @@ ap_guard
 fi
 
 # At-plug start (payload.sh early launch): the head unit may still be booting -> wait for a STABLE AppProjection pid.
-wait_app "${AA_WAIT_APP:-0}" || finish 3
+# No AppProjection: in full mode the hotspot, firewall and stopped home Wi-Fi from S4/S5 must not outlive this exit
+# (since S4 moved ahead of this wait, a timeout here left them up until the next reboot).
+wait_app "${AA_WAIT_APP:-0}" || { [ "$MODE" = full ] && teardown no-appprojection; finish 3; }
 echo "  AppProjection pid=$P smack=$(cat /proc/$P/attr/current 2>/dev/null) TracerPid=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/$P/status)" >>"$L"
 
 sec "S2 inject helper into AppProjection"

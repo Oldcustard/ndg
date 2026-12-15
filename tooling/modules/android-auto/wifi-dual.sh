@@ -187,6 +187,7 @@ watch(){
             fails=$((fails+1))
             if [ $fails -ge 5 ]; then
               say "giving up after 5 failed attempts (home network out of range, or the driver refuses $I) - wifi-to-ssh still works"
+              [ -d "/sys/class/net/$I" ] && down   # do not leave the extra interface on the radio for the rest of the drive
               break
             fi
             say "attempt $fails failed; retrying in 25 s"
