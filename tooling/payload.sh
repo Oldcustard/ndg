@@ -411,6 +411,12 @@ if [ "$(setv AA_CLUSTER_TBT)" = 1 ] || [ "$_pc" = 1 ] || [ "$_pc" = 2 ]; then
   echo "AA_CLUSTER_TBT=$(setv AA_CLUSTER_TBT) AA_PRECOND=${_pc:-0}: launched in background (nav receiver -> AppProjection, CANService follower)" >>"$L"
   fi
 fi
+# AA_NAVI_MUTE=1 (3D-High): navi_mute.so -> AppNavi, so the factory nav's no-route frames stop overwriting ours while AA
+# guides (muting only while nav-follow keeps /tmp/.ndg_navi_mute fresh). The shim refuses any AppNavi but 260319's.
+if [ "$(setv AA_NAVI_MUTE)" = 1 ] && [ "$(setv AA_CLUSTER_TBT)" = 1 ]; then
+  ( NAVI_MUTE_WAIT=240 sh "$CODE/modules/aa-cluster-tbt/navi_mute.sh" ) >/dev/null 2>&1 </dev/null &
+  echo "AA_NAVI_MUTE=1: launched in background (navi_mute.so -> AppNavi)" >>"$L"
+fi
 # <<< mod:aa-cluster-tbt
 # >>> mod:android-auto
 # Wireless AA hotspot password: per stick, random, kept on the stick (.ndg_aa_psk). The phone gets it over Bluetooth at

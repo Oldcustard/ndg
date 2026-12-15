@@ -1103,6 +1103,16 @@ static int rs_frame(int on, const char *what, int need_il){
   if (r==3) refused=1;
   if (!r) g_rs_on=on;                       /* the ACTIVE frame is standing -> we owe the cancel */
   return r; }
+/* AA_NAVI_MUTE=1 (3D-High): navi_mute.so (aa-cluster-tbt/navi_mute.sh, injected into AppNavi) drops AppNavi's own cluster
+   frames while this file is younger than 3 s. Touched every cycle while we show guidance, removed the moment we stop:
+   AppNavi's frames flow again at once (or within 3 s if CANService dies). The dry run never touches it. */
+static const char *P_NAVIMUTE = "/tmp/.ndg_navi_mute";
+static int g_mute_on = 0;
+static void navi_mute(int on){
+  if (dry) return;
+  if (on){ int fd=open(P_NAVIMUTE,O_WRONLY|O_CREAT|O_CLOEXEC,0644); if (fd>=0){ futimens(fd,NULL); close(fd); }
+           if (!g_mute_on){ g_mute_on=1; logf_("nav-follow: AppNavi's cluster frames MUTED while we guide (AA_NAVI_MUTE=1, %s)",P_NAVIMUTE); } }
+  else if (g_mute_on){ unlink(P_NAVIMUTE); g_mute_on=0; logf_("nav-follow: AppNavi's cluster frames unmuted"); } }
 static void follow_clear(const char *why){
   char w[160];
   snprintf(w,sizeof w,"nav-follow CLEAR 1/2 (%s)",why); tx(ID_NAV,NAV_CLEAR,w,0);
@@ -1366,6 +1376,8 @@ static int nav_follow(int for_s){
       if (lockheld){ lock_release(); lockheld=0; } }
     if (g_pcsum[0] && !strstr(g_fsum,"manual timer")){ size_t l=strlen(g_fsum); snprintf(g_fsum+l,sizeof g_fsum-l," · %s",g_pcsum); }
     if (strcmp(lsum,g_fsum) || cyc-tstat>=2000){ snprintf(lsum,sizeof lsum,"%s",g_fsum); tstat=cyc; write_status(g_follow_why); }   /* hub heartbeat */
+    { int m=0; if (showing && setting_int("AA_NAVI_MUTE",0)==1){ il_t li; interlock(&li); m = li.car3d && !li.fam2d; }
+      navi_mute(m); }
     /* Between cycles: the cluster shows the LAST frame it got, so another app's frame (AppNavi's no-route 0x4CC type 08
        "compass", its invalid 0x4E8) blanks our arrow until we send again. The record/CAN work above stays on a 500 ms
        cycle; here only the capture files are polled (every 100 ms) and ours is re-asserted the moment ours was replaced.
@@ -1390,6 +1402,7 @@ static int nav_follow(int for_s){
           g_react_n++; long t0=mono_ms(); g_fast=1;
           if (!tx(ID_DEST,l1E7,"nav-follow RE-ASSERT destination: another app's frame replaced ours",1)){ w1E7=wall_ms(); g_react_ms+=mono_ms()-t0; g_react_rec+=wall_ms()-g_over_hm; }
           g_fast=0; } } } }
+  navi_mute(0);
   if (showing || g_rs_on){ logf_("nav-follow: %s -> CLEAR",g_stop?"signal":"time limit"); follow_clear(g_stop?"SIGTERM":"end"); }
   snprintf(g_fstate,sizeof g_fstate,"idle"); snprintf(g_fsum,sizeof g_fsum,"follower stopped");
   if (pc_on){ if (!pcheld && pclock_try()) pcheld=1; pc_relay_cancel(g_stop?"SIGTERM":"time limit"); }
