@@ -167,6 +167,12 @@ static const uint8_t NAV_NOTURN[8] = {0x02,0x00,0x00,0x00,0x00,0x00,0x00,0xF0};
    the 0x63E all-FF list clear, then this reset 0x4CC 09 ff ff 00 ff ff ff f0 (also at route start). 3D-High only
    (passed to the wire unchanged by to3g; never sent to a 2D car), nav-follow with AA_TBT_LIST=1 only. */
 static const uint8_t NAV_RESET[8]  = {0x09,0xFF,0xFF,0x00,0xFF,0xFF,0xFF,0xF0};
+/* 3D-High destination (AppNavi, built-in route 15-12 t=1250-1260, work/logs/drive-20261216.md): approaching the destination
+   it sends 0x4CC 70 00 00 00 <metres LE> 00 00 (the flag, counting down) and the card F2 01 70 00 00 "Destination"; on
+   arrival 0x4CC 03 ff ff ff ff ff ff f0, then its clears and ~3 s later the 08 idle frame. 3D-High only (refused on 2D).
+   Built here as the Inster-shape 0x115 frame [70 00 00 00 hi lo unit tenth] that to3g turns into AppNavi's layout. */
+#define NAV_DEST_CODE 0x70
+static const uint8_t NAV_ARRIVED[8] = {0x03,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xF0};
 static const uint8_t DEST_INVALID[8] = {0xFF,0xFF,0xFF,0x00,0xFF,0xFF,0xFF,0x00};
 static const uint8_t TP_DEST_EMPTY[4] = {0xF4,0x00,0x00,0x00};
 static const uint8_t BAR_IDLE[8] = {0xFF,0xFF,0xFF,0xC0,0xFF,0xFF,0xFF,0x00};   /* AppNavi InitSendData 0x36dc980 */
@@ -198,7 +204,8 @@ static const uint8_t RSTART[8] = {0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00};
 static const uint8_t TP_CARD_EMPTY[4] = {0xF2,0x00,0x00,0x00};
 /* 3D-High lane guidance (AppNavi sendClusterLaneInfoData_Linux, 3gen ISO-TP 0x680 + 0x681, the same 81 bytes to both;
    traced in the car's AppNavi 2026-12-15, work/logs/appnavi-frames-vs-aa-20261215.md):
-   F1, lanes 1..8, 00, then per lane i byte 3+i = 2 bits per icon slot k (possibility: 1 possible, 3 recommended),
+   F1, lanes 1..8, 00, then per lane i byte 3+i = 2 bits per icon slot k (1 = this way / lit, 3 = not this way / dimmed;
+   no route: all 1 - built-in route drive 15-12 re-read 16-12, work/logs/drive-20261216.md),
    byte 0x13+3i+k = icon code (AppNavi's clock-derived code: 0 straight, 1 slight right, 2 slight left, 3 right, 4 left,
    5 sharp right, 6 sharp left, 7/8 U-turn), everything else 00. Clear = F1 + 80 x 00. AppNavi pairs it with the 0x640
    lane-point distance (bytes 0-1, metres). Nav-follow with AA_TBT_LANES=1 only, 3D-High only. */
@@ -252,6 +259,10 @@ static uint16_t to3g(uint16_t id, const uint8_t c[8], uint8_t n[8]){
   case 0x115:
     if (c[0]==0x08 || c[0]==0x02){ n[7]=0; g_icon3d=n[3]; return 0x4CC; }   /* idle/clear or route-active no-turn */
     if (!memcmp(c,NAV_RESET,8)){ g_icon3d=0; return 0x4CC; }      /* AppNavi's reset 09 ff ff 00 ff ff ff f0, as is */
+    if (!memcmp(c,NAV_ARRIVED,8)){ g_icon3d=0xFF; return 0x4CC; }  /* AppNavi's arrival 03 ff ff ff ff ff ff f0, as is */
+    if (c[0]==NAV_DEST_CODE){ n[3]=0; n[4]=c[5]; n[5]=c[4];        /* destination flag: AppNavi 70 00 00 00 2c 01 00 00 (300 m) */
+      if (c[6]>>4){ n[6]=(uint8_t)(0xF0|(c[6]>>4)); n[7]=SWN(c[7]); } else { n[6]=0; n[7]=0; }   /* km form: inferred, not seen */
+      g_icon3d=0; return 0x4CC; }
     n[4]=c[5]; n[5]=c[4];                                        /* 3D-High 0x4CC: distance little-endian */
     if (c[6]>>4){ n[3]=0xFF; n[6]=(uint8_t)(0xF0|(c[6]>>4)); n[7]=SWN(c[7]); }   /* km: F + unit, tenths in high nibble */
     else if (c[0]!=0x0D && c[0]!=0x1F && c[0]!=0x19){ n[3]=0xFF; n[6]=0xF0; n[7]=0; } /* far metres */
@@ -388,8 +399,8 @@ static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
                                   (one entry: u 00 dd dd ff ff ff ff, u = 00 metres or T1 km) or the all-FF clear */
     if (!memcmp(d,LIST_CLEAR,8)) return 1;
     int km = d[0]!=0;
-    if (d[1] || d[4]!=0xFF || d[5]!=0xFF || d[6]!=0xFF || d[7]!=0xFF || (km && ((d[0]&0x0F)!=1 || (d[0]>>4)>9 || d[3] || d[2]>99))){
-      *why="0x63E payload must be 00 00 mm mm FF FF FF FF (metres), T1 00 kk 00 FF FF FF FF (km, T tenths) or all FF"; return 0; }
+    if ((d[1] && d[1]!=0xFF) || d[4]!=0xFF || d[5]!=0xFF || d[6]!=0xFF || d[7]!=0xFF || (km && ((d[0]&0x0F)!=1 || (d[0]>>4)>9 || d[3] || d[2]>99))){
+      *why="0x63E payload must be 00 00|FF mm mm FF FF FF FF (metres; FF = destination), T1 00 kk 00 FF FF FF FF (km, T tenths) or all FF"; return 0; }
     return 1; }
   if (id==ID_ICON){ if (!memcmp(d,ICON_REQ,8)) return 1; *why="0x4CC payload must be 02 00 00 00 00 00 00 00"; return 0; }
   if (id==ID_CLUSTER){
@@ -398,11 +409,12 @@ static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
     uint8_t f=d[6]; if (!(f<=4 || f==0x0F)){ *why="0x4E8 flag must be 0..4 or F"; return 0; }
     return 1; }
   if (id==ID_NAV){
-    if (!memcmp(d,NAV_CLEAR,8) || !memcmp(d,NAV_NOTURN,8) || !memcmp(d,NAV_RESET,8)) return 1;
-    static const uint8_t T[]={0x0D,0x1F,0x19,0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0xAD,0xAE}; int ok=0;
+    if (!memcmp(d,NAV_CLEAR,8) || !memcmp(d,NAV_NOTURN,8) || !memcmp(d,NAV_RESET,8) || !memcmp(d,NAV_ARRIVED,8)) return 1;
+    static const uint8_t T[]={0x0D,0x1F,0x19,0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0xAD,0xAE,NAV_DEST_CODE}; int ok=0;
     for (size_t i=0;i<sizeof T;i++) if (d[0]==T[i]) ok=1;
     int rb = rb_type_ok(d[0]);
-    if (!ok && !rb){ *why="0x115 maneuver type not in the MurzzZ table / the AppNavi roundabout icons"; return 0; }
+    if (!ok && !rb){ *why="0x115 maneuver type not in the MurzzZ table / the AppNavi roundabout icons / the 3D-High destination flag 70"; return 0; }
+    if (d[0]==NAV_DEST_CODE && d[3]){ *why="0x115 destination flag 70: byte 3 must be 0"; return 0; }
     if (d[1]||d[2]){ *why="0x115 bytes 1,2 must be 0"; return 0; }
     if (!(d[3]==0x00||d[3]==0x06||d[3]==0x0C||d[3]==0x12||d[3]==0x1E||d[3]==0x24||d[3]==0x2A||(rb && d[3]==0x18))){ *why="0x115 direction not in table"; return 0; }
     if ((d[6]&0x0F) || (d[6]>>4)>1){ *why="0x115 byte 6 = unit<<4 (0 m / 1 km)"; return 0; }
@@ -449,14 +461,14 @@ static int lane_ok(const uint8_t *p, int n, const char **why){
     uint8_t pv=p[3+i];
     for (int k=0;k<3;k++){ int v=(pv>>(2*k))&3, ic=p[0x13+3*i+k];
       if (i>=nl && (v||ic)){ *why="lane frame: data beyond the lane count"; return 0; }
-      if (v==2){ *why="lane frame: possibility 2 is not used (1 possible, 3 recommended)"; return 0; }
+      if (v==2){ *why="lane frame: possibility 2 is not used (1 this way, 3 not this way)"; return 0; }
       if (!v && ic){ *why="lane frame: icon in an unused slot"; return 0; }
       if (v && !lane_icon_ok(ic)){ *why="lane frame: icon code 1..8 (compass) or 0x10/0x12 (straight+right lane)"; return 0; } }
     if (pv>>6){ *why="lane frame: possibility bits 6-7 unused"; return 0; } }
   for (int b=0x43;b<LANE_LEN;b++) if (p[b]){ *why="lane frame: bytes 0x43.. (pocket/bus/hi-pass masks) must be 00"; return 0; }
   return 1; }
 /* ISO-TP 0x49B text: F0 + UTF-16LE + 00 00 (street) or F4 00 + UTF-16LE + 00 00 (destination); <= 80 bytes */
-static int card_code_ok(uint8_t c){ return (c>=0x41 && c<=0x49) || c==0xAD || c==0xAE || rb_type_ok(c); }
+static int card_code_ok(uint8_t c){ return (c>=0x41 && c<=0x49) || c==0xAD || c==0xAE || c==NAV_DEST_CODE || rb_type_ok(c); }
 static int tp_ok(const uint8_t *p, int n, const char **why){
   if (n<4 || n>80){ *why="0x49B text length 4..80"; return 0; }
   if (p[0]==0xF2){             /* TBT card (AA_TBT_CARDS): the clear, or one card in AppNavi's shape */
@@ -818,6 +830,7 @@ static int tx(uint16_t id, const uint8_t d[8], const char *what, int need_il){
     char tw[700]; snprintf(tw,sizeof tw,"%s | %s",need_il?"data fresh, 2D, moving allowed":"[exempt cancel]",il.why); snprintf(il.why,sizeof il.why,"%s",tw); }
   else if (need_il && !il.ok){ logf_("REFUSED id=0x%03X [%s] %s: NOT PARKED/DATA: %s",id,hx,what,il.why); write_status(il.why); return 4; }
   if (id==ID_BAR && d[0]!=0xFF && !il.car3d){ logf_("REFUSED id=0x123 [%s] %s: the lane-point distance is a 3D-High (0x640) form only",hx,what); return 3; }
+  if (id==ID_NAV && (d[0]==NAV_DEST_CODE || !memcmp(d,NAV_ARRIVED,8)) && !il.car3d){ logf_("REFUSED id=0x115 [%s] %s: the destination flag 70 / arrival 03 are AppNavi's 3D-High frames (0x4CC) only",hx,what); return 3; }
   if (id==ID_NAV && !memcmp(d,NAV_RESET,8) && !il.car3d){ logf_("REFUSED id=0x115 [%s] %s: the 09 reset is AppNavi's 3D-High frame (0x4CC) only",hx,what); return 3; }
   if (inster_id(id) && !il.inster && !il.car3d){ logf_("REFUSED id=0x%03X [%s] %s: Inster-only frame and ndg_canrx does not report %s",id,hx,what,il.fam2d?"CARCODE AX (a 2D car that is not an Inster; TRY_UNTESTED=1 lets its owner try)":"CARFAM 2D + CARCODE AX"); write_status(il.why); return 3; }
   rate_wait(id);
@@ -894,16 +907,19 @@ static int lane_build(const char *s, uint8_t p[LANE_LEN], char *desc, size_t dn)
     int h = *c=='*'; if (h) c++;
     if (v<1 || v>9 || na[lane]>=3) continue;
     sh[lane][na[lane]]=v; hl[lane][na[lane]]=h; na[lane]++; }
-  int any=0, combo=0;
+  int any=0, combo=0, anyhl=0;
+  for (int i=0;i<=lane;i++) for (int j=0;j<na[i];j++) if (hl[i][j]) anyhl=1;
+#define LPOS(h) ((h)||!anyhl ? 1 : 3)      /* AppNavi: 1 = this way (lit), 3 = not this way; no recommendation -> all 1 */
   for (int i=0;i<=lane;i++){
     if (!na[i]) continue;
     any=1;
     if (na[i]==2 && ((sh[i][0]==1 && sh[i][1]==5) || (sh[i][0]==5 && sh[i][1]==1))){
       int st = sh[i][0]==1 ? 0 : 1;                                  /* straight slot first, as AppNavi */
       p[0x13+3*i]=0x10; p[0x13+3*i+1]=0x12;
-      p[3+i]=(uint8_t)((hl[i][st]?3:1) | ((hl[i][1-st]?3:1)<<2)); continue; }
+      p[3+i]=(uint8_t)(LPOS(hl[i][st]) | (LPOS(hl[i][1-st])<<2)); continue; }
     int k=0; if (na[i]>1){ combo=1; for (int j=0;j<na[i];j++) if (hl[i][j]){ k=j; break; } }
-    p[0x13+3*i]=(uint8_t)A2C[sh[i][k]]; p[3+i]=(uint8_t)(hl[i][k]?3:1); }
+    p[0x13+3*i]=(uint8_t)A2C[sh[i][k]]; p[3+i]=(uint8_t)LPOS(hl[i][k]); }
+#undef LPOS
   if (!any) return 0;
   p[1]=(uint8_t)(lane+1);
   snprintf(desc,dn,"%d lanes '%s'%s",lane+1,s,combo?" (two-arrow lane shown with one arrow)":"");
@@ -1026,13 +1042,17 @@ static int aa_to_man(int t){
 #define SMOOTH_UP_MS    3000   /* a small distance INCREASE (GPS jitter) must persist this long before it is shown */
 #define NEAR_IN_M        400   /* near (junction) layout below 400 m (MurzzZ) ... */
 #define NEAR_OUT_M       450   /* ... and back to far only at >= 450 m (hysteresis) */
-typedef struct { int ok, rb; uint8_t tn, tf, dir; char name[64]; } arrow_t;
+typedef struct { int ok, rb, dest; uint8_t tn, tf, dir; char name[64]; } arrow_t;
 static const uint8_t RB_DIR[12]={0x00,0x06,0,0x0C,0x12,0,0x18,0,0x1E,0x24,0,0x2A};   /* exit k -> direction (7.5 deg units) */
 static const char *RB_NAME[12]={"straight on","slight right","","right","sharp right","","back (U)","","sharp left","left","","slight left"};
 /* AA step -> cluster arrow. 0 = no arrow for it (merges, depart, ferries, destination, unknown, roundabouts without an exit
    angle): never a substitute arrow (MurzzZ s7). Roundabouts with the phone's exit angle -> the factory roundabout icon. */
-static int aa_arrow(const aanav_t *n, int rb_on, arrow_t *a){
+static int aa_arrow(const aanav_t *n, int rb_on, int dest_on, arrow_t *a){
   memset(a,0,sizeof *a);
+  /* AA destination steps (39 destination, 40 straight, 41 left, 42 right; aa_nav_parse.h) -> AppNavi's destination flag 70
+     (3D-High, AA_TBT_DEST=1). AppNavi has no side for it (one capture), so left / right show the same flag. */
+  if (dest_on && n->mv>=39 && n->mv<=42){ static const char *S[4]={"","ahead","on the left","on the right"};
+    a->ok=1; a->dest=1; a->tn=a->tf=NAV_DEST_CODE; a->dir=0; snprintf(a->name,sizeof a->name,"destination %s",S[n->mv-39]); return 1; }
   int man=aa_to_man(n->mv);
   if (man>=0){ a->ok=1; a->tn=MAN_NEAR[man]; a->tf=MAN_FAR[man]; a->dir=MAN_DIR[man]; snprintf(a->name,sizeof a->name,"%s",MAN_NAME[man]); return 1; }
   int cw=-1;
@@ -1131,18 +1151,27 @@ static void navi_mute(int on){
   if (on){ int fd=open(P_NAVIMUTE,O_WRONLY|O_CREAT|O_CLOEXEC,0644); if (fd>=0){ futimens(fd,NULL); close(fd); }
            if (!g_mute_on){ g_mute_on=1; logf_("nav-follow: AppNavi's cluster frames MUTED while we guide (AA_NAVI_MUTE=1, %s)",P_NAVIMUTE); } }
   else if (g_mute_on){ unlink(P_NAVIMUTE); g_mute_on=0; logf_("nav-follow: AppNavi's cluster frames unmuted"); } }
-static void follow_clear(const char *why){
+#define DEST_ARRIVE_M 300      /* guidance ending within this distance of the destination flag = arrived */
+static void follow_clear(const char *why, int arrived){
   char w[160];
-  snprintf(w,sizeof w,"nav-follow CLEAR 1/2 (%s)",why); tx(ID_NAV,NAV_CLEAR,w,0);
-  tx(ID_BAR,BAR_IDLE,"nav-follow bar idle (AppNavi idle frame)",0);
-  tx(ID_NAV,NAV_CLEAR,"nav-follow CLEAR 2/2",0);
+  /* arrived (3D-High): AppNavi's order - 03 arrival frame, its other clears, the 08 idle frame ~3 s later */
+  if (arrived && tx(ID_NAV,NAV_ARRIVED,"nav-follow ARRIVED (0x4CC 03 ff .. f0, as AppNavi at the destination)",0)) arrived=0;
+  if (!arrived){
+    snprintf(w,sizeof w,"nav-follow CLEAR 1/2 (%s)",why); tx(ID_NAV,NAV_CLEAR,w,0);
+    tx(ID_BAR,BAR_IDLE,"nav-follow bar idle (AppNavi idle frame)",0);
+    tx(ID_NAV,NAV_CLEAR,"nav-follow CLEAR 2/2",0); }
   tx(ID_DEST,DEST_INVALID,"nav-follow destination cleared (0x1E7 invalid, AppNavi end of route)",0);
   tx_tp(TP_DEST_EMPTY,4,"nav-follow destination name cleared (empty F4)",0);
   if (g_rs_on) rs_frame(0,"nav-follow route state cleared (0x0C7/0x227 status 0, as AppNavi end of route)",0);
   if (g_list_on && !tx(ID_LIST,LIST_CLEAR,"nav-follow TBT list cleared (0x63E all-FF, AppNavi end of route)",0)) g_list_on=0;
   if (g_pat_on && !tx(ID_PATTERN,PAT_CLEAR,"nav-follow junction pattern cleared (0x642 all-FF, AppNavi end of route)",0)) g_pat_on=0;
   if (g_lane_on && !tx_lane(LANE_CLEAR,"nav-follow lanes cleared (F1 + 00s, end of route)",0)) g_lane_on=0;
-  if (g_card_on && !tx_tp(TP_CARD_EMPTY,4,"nav-follow TBT card cleared (F2 00 00 00, end of route)",0)) g_card_on=0; }
+  if (g_card_on && !tx_tp(TP_CARD_EMPTY,4,"nav-follow TBT card cleared (F2 00 00 00, end of route)",0)) g_card_on=0;
+  if (arrived){
+    for (int i=0;i<30 && !g_stop;i++) sleep_ms(100);                /* the arrival frame stands ~3 s, as AppNavi's */
+    snprintf(w,sizeof w,"nav-follow CLEAR 1/2 (%s, after the arrival frame)",why); tx(ID_NAV,NAV_CLEAR,w,0);
+    tx(ID_BAR,BAR_IDLE,"nav-follow bar idle (AppNavi idle frame)",0);
+    tx(ID_NAV,NAV_CLEAR,"nav-follow CLEAR 2/2",0); } }
 static void pc_st(uint8_t d[8], int st, int cn);
 static void pc_dt(uint8_t d[8], unsigned D, unsigned T);
 /* ---- Maps -> preconditioning relay state (one per nav-follow process) */
@@ -1220,6 +1249,7 @@ static int nav_follow(int for_s){
   uint8_t lcard[84]; int lcardn=0, card_stage=0, card_off=0, rstart_sent=0; long t_card=0;   /* AA_TBT_CARDS / AA_TBT_4DF */
   smooth_t sm; memset(&sm,0,sizeof sm); long t_arrow=-100000, tstat=-100000; int arrow_up=0, holdlog=0, destlog=0;
   char lsum[200]=""; int pcbusy=0;
+  long dest_last=-1, t_dest=0;                          /* AA destination step: its last distance (-1 = not one) */
   while (!g_stop && (for_s<=0 || mono_ms()-t0 < for_s*1000L)){
     long cyc=mono_ms(); aanav_t n; char why[400]; int ok=follow_ok(&n,why,sizeof why);
     int lmode = setting_int("AA_TBT_LIST",0)==1;
@@ -1253,7 +1283,9 @@ static int nav_follow(int for_s){
         if (!rs_frame(1,wr,1)){ t_rs=cyc; w_rs=wall_ms(); } }
       int rb_on = setting_int("AA_TBT_ROUNDABOUT",1)!=0;
       long refresh_ms = (long)setting_int("AA_TBT_REFRESH_S",2)*1000; /* : 2 s keep-alive (AppNavi overwrites) */ if (refresh_ms>60000) refresh_ms=60000;
-      arrow_t ar; int has = aa_arrow(&n,rb_on,&ar) && n.dist>=0;
+      int dest_on = 0; if (setting_int("AA_TBT_DEST",1)==1){ il_t id_; interlock(&id_); dest_on = id_.car3d && !id_.fam2d; }
+      arrow_t ar; int has = aa_arrow(&n,rb_on,dest_on,&ar) && n.dist>=0;
+      if (has){ dest_last = ar.dest ? n.dist : -1; t_dest = cyc; }
       uint8_t f115[8], f123[8]; char w[200];
       if (has){
         long r=n.dist;
@@ -1327,7 +1359,7 @@ static int nav_follow(int for_s){
          sent right after each 0x115 change; all-FF when the manoeuvre is passed with no next turn (then the 09 reset). */
       if (lmode){
         uint8_t fl[8]; int want=0; char wl[160];
-        if (has){ memset(fl,0xFF,8); fl[0]=(uint8_t)(ldu?((ldt<<4)|1):0); fl[1]=0; fl[2]=(uint8_t)(ldw&0xFF); fl[3]=(uint8_t)((ldw>>8)&0xFF); want=1;
+        if (has){ memset(fl,0xFF,8); fl[0]=(uint8_t)(ldu?((ldt<<4)|1):0); fl[1]=(uint8_t)(ar.dest?0xFF:0); fl[2]=(uint8_t)(ldw&0xFF); fl[3]=(uint8_t)((ldw>>8)&0xFF); want=1;
           if (ldu) snprintf(wl,sizeof wl,"nav-follow TBT list 0x63E (this manoeuvre %lu.%u km, none after; AppNavi list shape)",ldw,ldt);
           else snprintf(wl,sizeof wl,"nav-follow TBT list 0x63E (this manoeuvre %lu m, none after; AppNavi list shape)",ldw); }
         else if (rst && g_list_on){ memcpy(fl,LIST_CLEAR,8); want=1; snprintf(wl,sizeof wl,"nav-follow TBT list cleared (0x63E all-FF, manoeuvre passed, as AppNavi)"); }
@@ -1389,7 +1421,9 @@ static int nav_follow(int for_s){
       if (strcmp(lastwhy,wk) || showing){ logf_("nav-follow: %s%s",showing?"STOP -> CLEAR: ":"idle, nothing sent: ",why); snprintf(lastwhy,sizeof lastwhy,"%s",wk);
                                  snprintf(g_state,sizeof g_state,"nav-follow idle"); write_status(why); }
       snprintf(g_fstate,sizeof g_fstate,"idle"); snprintf(g_fsum,sizeof g_fsum,"waiting: %s",!n.ok_rec?"no phone record (Android Auto not connected?)":!n.active?"no guidance in Maps":setting_on()?"car / record check failed":"switched off");
-      if (showing || g_rs_on){ follow_clear("interlock lost"); showing=0; lst[0]=ldn[0]=0; memset(l1E7,0,8); lcardn=0; card_stage=0; rstart_sent=0; }
+      /* guidance ended right after the destination step was close (AA: 50 m, then active=0): AppNavi's arrival sequence */
+      int arrived = showing && l115[0]==NAV_DEST_CODE && dest_last>=0 && dest_last<=DEST_ARRIVE_M && cyc-t_dest<15000;
+      if (showing || g_rs_on){ follow_clear(arrived?"arrived at the destination":"interlock lost",arrived); showing=0; dest_last=-1; lst[0]=ldn[0]=0; memset(l1E7,0,8); lcardn=0; card_stage=0; rstart_sent=0; }
       arrow_up=0; sm.have=0;
       if (lockheld){ lock_release(); lockheld=0; } }
     if (g_pcsum[0] && !strstr(g_fsum,"manual timer")){ size_t l=strlen(g_fsum); snprintf(g_fsum+l,sizeof g_fsum-l," · %s",g_pcsum); }
@@ -1421,7 +1455,7 @@ static int nav_follow(int for_s){
           if (!tx(ID_DEST,l1E7,"nav-follow RE-ASSERT destination: another app's frame replaced ours",1)){ w1E7=wall_ms(); g_react_ms+=mono_ms()-t0; g_react_rec+=wall_ms()-g_over_hm; }
           g_fast=0; } } } }
   navi_mute(0);
-  if (showing || g_rs_on){ logf_("nav-follow: %s -> CLEAR",g_stop?"signal":"time limit"); follow_clear(g_stop?"SIGTERM":"end"); }
+  if (showing || g_rs_on){ logf_("nav-follow: %s -> CLEAR",g_stop?"signal":"time limit"); follow_clear(g_stop?"SIGTERM":"end",0); }
   snprintf(g_fstate,sizeof g_fstate,"idle"); snprintf(g_fsum,sizeof g_fsum,"follower stopped");
   if (pc_on){ if (!pcheld && pclock_try()) pcheld=1; pc_relay_cancel(g_stop?"SIGTERM":"time limit"); }
   if (lockheld) lock_release();
