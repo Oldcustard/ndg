@@ -19,7 +19,9 @@
 # Revert: NDG_REVERT=1 -> 'disarm' in place (all 5 pointers restored, sender stops, no restart). The .so stays
 #   mapped but inert. EV_AA_REVERT_RESTART=1 additionally restarts AppProjection to unmap it. Reboot also reverts.
 # Re-run while loaded -> just re-arms (ndg_inject refuses a second load by design).
-# Tunables: EV_AA_CAPACITY_WH (default: the car BMS value from CAN 0x56D when ndg_canrx has it, else 49000 = the Inster)
+# Tunables: EV_AA_CAPACITY_WH (environment, else the same key in ndg-settings.conf, e.g. EV_AA_CAPACITY_WH=77400;
+#   default: the car BMS value from CAN 0x56D when ndg_canrx has it, else 49000 = the Inster. Cars without 0x56D,
+#   e.g. E-GMP, have no capacity signal the head unit knows, so set it there)
 #   EV_AA_CURVE (auto = the charging curve only on an Inster, 1 always, 0 never; no curve = Maps shows charge time unknown)  EV_AA_SOC (0..100 bench override)  EV_AA_OUTSIDE_TEMP  EV_AA_ROAD_A
 #   EV_AA_FUEL_FIX (1: add FuelType ELECTRIC if missing)  EV_AA_CONNECTORS ("2,5"=Type2+CCS2, only if none advertised)
 #   EV_AA_WAIT (s to wait for AppProjection to appear, default 60; boot use: 240)
@@ -94,6 +96,9 @@ while [ -z "$P" ] && [ $i -lt $((W*2)) ]; do sleep 0.5 2>/dev/null || { sleep 1;
 echo "  AppProjection pid=$P smack=$(cat /proc/$P/attr/current 2>/dev/null) TracerPid=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/$P/status)" >>"$L"
 
 sec "S1 config + control files (tmpfs only)"
+# EV_AA_CAPACITY_WH: environment first, else the stick setting (KEY=digits, copied to /tmp/.ndg_settings.conf at plug)
+[ -n "${EV_AA_CAPACITY_WH:-}" ] || EV_AA_CAPACITY_WH=$(sed -n 's/^EV_AA_CAPACITY_WH=\([0-9]*\).*/\1/p' /tmp/.ndg_settings.conf 2>/dev/null | head -n 1)
+[ "${EV_AA_CAPACITY_WH:-0}" -gt 1000 ] 2>/dev/null || EV_AA_CAPACITY_WH=
 DS=$(command -v dbus-send 2>/dev/null)
 {
   [ -n "${EV_AA_CAPACITY_WH:-}" ] && echo "EV_AA_CAPACITY_WH=$EV_AA_CAPACITY_WH"
