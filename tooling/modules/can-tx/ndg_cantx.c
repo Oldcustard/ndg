@@ -435,6 +435,11 @@ static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
     return 1; }
   *why="ID not allowed"; return 0; }
 /* lane picture 0x680/0x681: exactly AppNavi's stTPLaneInfo shape (see ID_LANE_A); anything else is refused */
+/* lane icon codes, from AppNavi's own frames paired with the phone's lanes at the same junctions (drives 15-12): a clockwise
+   compass 1 straight, 2 slight right, 3 right, 4 sharp right, 5 U-turn, 6 sharp left, 7 left, 8 slight left (1/2/3/7 seen,
+   the rest by the pattern); a straight+right lane = 10 + 12. Other two-arrow codes exist (09 0C 0D 13 14 23) but are not
+   tied to phone data, so they are never sent. */
+static int lane_icon_ok(uint8_t ic){ return (ic>=1 && ic<=8) || ic==0x10 || ic==0x12; }
 static int lane_ok(const uint8_t *p, int n, const char **why){
   if (n!=LANE_LEN || p[0]!=0xF1){ *why="lane frame must be 81 bytes starting F1"; return 0; }
   if (!memcmp(p,LANE_CLEAR,LANE_LEN)) return 1;
@@ -446,7 +451,7 @@ static int lane_ok(const uint8_t *p, int n, const char **why){
       if (i>=nl && (v||ic)){ *why="lane frame: data beyond the lane count"; return 0; }
       if (v==2){ *why="lane frame: possibility 2 is not used (1 possible, 3 recommended)"; return 0; }
       if (!v && ic){ *why="lane frame: icon in an unused slot"; return 0; }
-      if (ic>8){ *why="lane frame: icon code 0..8"; return 0; } }
+      if (v && !lane_icon_ok(ic)){ *why="lane frame: icon code 1..8 (compass) or 0x10/0x12 (straight+right lane)"; return 0; } }
     if (pv>>6){ *why="lane frame: possibility bits 6-7 unused"; return 0; } }
   for (int b=0x43;b<LANE_LEN;b++) if (p[b]){ *why="lane frame: bytes 0x43.. (pocket/bus/hi-pass masks) must be 00"; return 0; }
   return 1; }
@@ -873,22 +878,35 @@ static int tx_lane(const uint8_t *p, const char *what, int need_il){
     else { logf_("SEND-ERROR TP id=0x%03X [%s] %s -> %s",lid,hx,what,r==-2?err:r<0?"timeout/io":err); rc=7; } }
   write_status(il.why); return rc; }
 /* AA lanes "4+1|1|5*" (shape, '*' = recommended, '+' = more arrows in a lane, '|' = next lane, left to right) -> lane
-   frame. AA shapes: 1 straight, 2/3 slight L/R, 4/5 L/R, 6/7 sharp L/R, 8/9 U-turn L/R. 0 = nothing to show. */
+   frame. AA shapes: 1 straight, 2/3 slight L/R, 4/5 L/R, 6/7 sharp L/R, 8/9 U-turn L/R. 0 = nothing to show.
+   Cluster icons: see lane_icon_ok. One arrow per lane as a rule; straight+right = AppNavi's 10 + 12; any other
+   two-arrow lane shows its recommended arrow (else its first), as its real codes are unknown. */
 static int lane_build(const char *s, uint8_t p[LANE_LEN], char *desc, size_t dn){
-  static const int A2C[10]={-1,0,2,1,4,3,6,5,7,8};
+  static const int A2C[10]={-1,1,8,2,7,3,6,4,5,5};
+  int sh[8][3], hl[8][3], na[8]; memset(na,0,sizeof na);
   memset(p,0,LANE_LEN); p[0]=0xF1; desc[0]=0;
-  int lane=0, slot=0, any=0;
+  int lane=0;
   for (const char *c=s; *c; ){
-    if (*c=='|'){ lane++; slot=0; c++; if (lane>=8) return 0; continue; }
+    if (*c=='|'){ lane++; c++; if (lane>=8) return 0; continue; }
     if (*c=='+'){ c++; continue; }
     if (*c<'0' || *c>'9'){ c++; continue; }                       /* '?' = a lane with no arrow */
     int v=0; while (*c>='0' && *c<='9'){ v=v*10+(*c-'0'); c++; }
-    int hl = *c=='*'; if (hl) c++;
-    if (v<1 || v>9 || slot>=3) continue;
-    p[0x13+3*lane+slot]=(uint8_t)A2C[v]; p[3+lane]|=(uint8_t)((hl?3:1)<<(2*slot)); slot++; any=1; }
+    int h = *c=='*'; if (h) c++;
+    if (v<1 || v>9 || na[lane]>=3) continue;
+    sh[lane][na[lane]]=v; hl[lane][na[lane]]=h; na[lane]++; }
+  int any=0, combo=0;
+  for (int i=0;i<=lane;i++){
+    if (!na[i]) continue;
+    any=1;
+    if (na[i]==2 && ((sh[i][0]==1 && sh[i][1]==5) || (sh[i][0]==5 && sh[i][1]==1))){
+      int st = sh[i][0]==1 ? 0 : 1;                                  /* straight slot first, as AppNavi */
+      p[0x13+3*i]=0x10; p[0x13+3*i+1]=0x12;
+      p[3+i]=(uint8_t)((hl[i][st]?3:1) | ((hl[i][1-st]?3:1)<<2)); continue; }
+    int k=0; if (na[i]>1){ combo=1; for (int j=0;j<na[i];j++) if (hl[i][j]){ k=j; break; } }
+    p[0x13+3*i]=(uint8_t)A2C[sh[i][k]]; p[3+i]=(uint8_t)(hl[i][k]?3:1); }
   if (!any) return 0;
   p[1]=(uint8_t)(lane+1);
-  snprintf(desc,dn,"%d lanes '%s'",lane+1,s);
+  snprintf(desc,dn,"%d lanes '%s'%s",lane+1,s,combo?" (two-arrow lane shown with one arrow)":"");
   return 1; }
 /* ISO-TP text on 0x49B: SetCANTPMicomRecv([04 9B len payload..]) */
 static int tx_tp(const uint8_t *p, int n, const char *what, int need_il){
