@@ -5,7 +5,7 @@
 # cancel (also on Stop and on unplug). RAM-only: the binary is staged to an exec tmpfs (the stick is noexec).
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PC_DIR="$(cd "$(dirname "$0")" && pwd)"; PC_USB="$(cd "$PC_DIR/../.." && pwd)"
-EXP_CANSERVICE=df869056cec7c7b5dc2d8384a0ff6b0c68f9f1cfa7b1b5abe247e348d118ca19   # rewritten by the CANService build script
+EXP_CANSERVICE=cc9ad030eb418e39387c154fca8c9b850420fa94678a5788ac07642a8742252d   # rewritten by the CANService build script
 PT_REQ=/tmp/.ndg_ptimer.req; PT_PID=/tmp/.ndg_ptimer.pid; PT_STF=/tmp/.ndg_ptimer_status; PT_JSON=/tmp/.ndg_ptimer.json
 pst(){ echo "$(date +%H:%M:%S 2>/dev/null) $*" > "$PT_STF"; }
 PC_SESS=$(cat /tmp/.ndg_session_dir 2>/dev/null); [ -d "$PC_SESS" ] || PC_SESS="$(cat /tmp/.ndg_stick_dir 2>/dev/null)"; [ -d "$PC_SESS" ] || PC_SESS="$PC_USB"
