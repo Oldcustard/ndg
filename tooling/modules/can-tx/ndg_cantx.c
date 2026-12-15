@@ -18,6 +18,9 @@
  *   (Fork note: 0x0C7 is never accepted as a requested ID. On a 3D-High car to3g() turns 0x227 into 0x0C7 - upstream
  *   behaviour for the precond relay - and nav-follow's ROUTE STATE uses that path, limited in tx() to AppNavi's own two
  *   payloads ff 00 00 20 / ff 00 00 00 00 00 00 00.)
+ * (Fork, 2026-12-15, AA_TBT_LANES=1: nav-follow on a 3D-High car may also send the lane picture as ISO-TP 0x680 + 0x681
+ *   (AppNavi sendClusterLaneInfoData_Linux shape, checked by lane_ok) through the same SetCANTPMicomRecv call site, and
+ *   the 0x640 lane-point distance in 0x123 bytes 0-1. Refused on any other car and outside nav-follow.)
  * The allowlist and the 0x4CC/0x4E8 payload rules are HARD-CODED below (not configurable, no bypass flag, no env).
  * Nothing else is ever called: no other MICOM method, no other bus, no ISO-TP/UDS, no CAN socket at all.
  *
@@ -183,6 +186,17 @@ static const uint8_t LIST_CLEAR[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 #define ID_PATTERN 0x642
 static const uint8_t PAT_TURN[8]  = {0x00,0x00,0xFF,0xFF,0xFF,0xFF,0x00,0x00};
 static const uint8_t PAT_CLEAR[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00,0x00};
+/* 3D-High lane guidance (AppNavi sendClusterLaneInfoData_Linux, 3gen ISO-TP 0x680 + 0x681, the same 81 bytes to both;
+   traced in the car's AppNavi 2026-12-15, work/logs/appnavi-frames-vs-aa-20261215.md):
+   F1, lanes 1..8, 00, then per lane i byte 3+i = 2 bits per icon slot k (possibility: 1 possible, 3 recommended),
+   byte 0x13+3i+k = icon code (AppNavi's clock-derived code: 0 straight, 1 slight right, 2 slight left, 3 right, 4 left,
+   5 sharp right, 6 sharp left, 7/8 U-turn), everything else 00. Clear = F1 + 80 x 00. AppNavi pairs it with the 0x640
+   lane-point distance (bytes 0-1, metres). Nav-follow with AA_TBT_LANES=1 only, 3D-High only. */
+#define ID_LANE_A 0x680
+#define ID_LANE_B 0x681
+#define LANE_LEN  81
+#define LANE_SHOW_M 1000      /* lanes shown from 1 km before the turn (AppNavi on 12-12: from 700 m) */
+static uint8_t LANE_CLEAR[LANE_LEN] = {0xF1};
 static const uint8_t ICON_REQ[8]   = {0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
 /* neutral 0x4E8: tenths 0 / unit m, value 0, flag F (none) -- Fidel10/WiCAN layout */
 static const uint8_t CLUSTER_CLEAR[8] = {0x00,0x00,0x00,0x00,0x00,0x00,0x0F,0x00};
@@ -261,6 +275,7 @@ static int g_ptimer = 0;       /* 1 = precond-timer policy: TIMER interlock (fre
 static int g_rs = 0;
 static int g_rs_on = 0;       /* 1 = our route-state ACTIVE frame is standing (the cancel is owed) */
 static int g_pat_on = 0;      /* 1 = our 0x642 "turn exists" frame is standing (the all-FF clear is owed) */
+static int g_lane_on = 0;     /* 1 = our 0x680/0x681 lane picture is standing (the clear is owed) */
 static int g_list_on = 0;     /* 1 = our 0x63E TBT list is standing (the all-FF clear is owed) */
 #define RS_REASSERT_MS 30000   /* re-send the route state every 30 s while guiding (AppNavi: once per route) */
 #define PC_PERIOD_MS 5100  /* relay 0x558 cadence (AppNavi >= 5001 ms) */
@@ -378,6 +393,11 @@ static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
     /* 0x123 = vendor HU_CLU_PE_07 (CLUSTER-MESSAGES.md): bytes 0-2 = Remained_Distance to the LANE-guidance point. We have no
        lane point: FF FF FF (else the cluster shows a stray "0 m" box), bar in byte 7; idle = AppNavi's InitSendData frame */
     if (!memcmp(d,BAR_IDLE,8)) return 1;
+    /* AA_TBT_LANES (3D-High only, checked in tx()): bytes 0-1 = metres to the lane point (big-endian here; to3g swaps),
+       1..LANE_SHOW_M, byte 2 = 00 (unit m) - AppNavi's 640 bc 02 00 00 .. next to its lane picture (12-12) */
+    if (d[0]!=0xFF && d[2]==0 && !d[3] && d[4]==0xFF && d[5]==0xFF && !d[6] && d[7]<=100){
+      unsigned m=((unsigned)d[0]<<8)|d[1]; if (m>=1 && m<=LANE_SHOW_M) return 1;
+      *why="0x123 lane-point distance must be 1..1000 m"; return 0; }
     if (d[0]!=0xFF||d[1]!=0xFF||d[2]!=0xFF||d[3]||d[4]!=0xFF||d[5]!=0xFF||d[6]||d[7]>100){ *why="0x123 must be FF FF FF 00 FF FF 00 LL (LL 0..100) or the idle FF FF FF C0 FF FF FF 00"; return 0; }
     return 1; }
   if (id==ID_DEST){
@@ -395,6 +415,22 @@ static int payload_ok(uint16_t id, const uint8_t d[8], const char **why){
     if (d[0]!=0xFF||d[1]||d[2]||d[3]||d[4]||(d[7]&7)){ *why="0x558 must be FF 00 00 00 00 D>>3 .. (AppNavi layout)"; return 0; }
     return 1; }
   *why="ID not allowed"; return 0; }
+/* lane picture 0x680/0x681: exactly AppNavi's stTPLaneInfo shape (see ID_LANE_A); anything else is refused */
+static int lane_ok(const uint8_t *p, int n, const char **why){
+  if (n!=LANE_LEN || p[0]!=0xF1){ *why="lane frame must be 81 bytes starting F1"; return 0; }
+  if (!memcmp(p,LANE_CLEAR,LANE_LEN)) return 1;
+  int nl=p[1];
+  if (nl<1 || nl>8 || p[2]){ *why="lane frame: 1..8 lanes, byte 2 = 00"; return 0; }
+  for (int i=0;i<16;i++){
+    uint8_t pv=p[3+i];
+    for (int k=0;k<3;k++){ int v=(pv>>(2*k))&3, ic=p[0x13+3*i+k];
+      if (i>=nl && (v||ic)){ *why="lane frame: data beyond the lane count"; return 0; }
+      if (v==2){ *why="lane frame: possibility 2 is not used (1 possible, 3 recommended)"; return 0; }
+      if (!v && ic){ *why="lane frame: icon in an unused slot"; return 0; }
+      if (ic>8){ *why="lane frame: icon code 0..8"; return 0; } }
+    if (pv>>6){ *why="lane frame: possibility bits 6-7 unused"; return 0; } }
+  for (int b=0x43;b<LANE_LEN;b++) if (p[b]){ *why="lane frame: bytes 0x43.. (pocket/bus/hi-pass masks) must be 00"; return 0; }
+  return 1; }
 /* ISO-TP 0x49B text: F0 + UTF-16LE + 00 00 (street) or F4 00 + UTF-16LE + 00 00 (destination); <= 80 bytes */
 static int tp_ok(const uint8_t *p, int n, const char **why){
   if (n<4 || n>80){ *why="0x49B text length 4..80"; return 0; }
@@ -541,7 +577,7 @@ static int dbus_open(char *err, size_t en){
 /* ------------------------------------------------------------------ rate limiter + lock */
 static long last_any=-100000, last_disp[2]={-100000,-100000};   /* [0]=0x4E8 [1]=0x4CC */
 static long last_id[8]={-100000,-100000,-100000,-100000,-100000,-100000,-100000,-100000};   /* 115 123 1E7 227 558 49B */
-static int  idx_of(uint16_t id){ return id==ID_NAV?0:id==ID_BAR?1:id==ID_DEST?2:id==ID_PCST?3:id==ID_PCDT?4:id==ID_TP_TEXT?5:-1; }
+static int  idx_of(uint16_t id){ return id==ID_NAV?0:id==ID_BAR?1:id==ID_DEST?2:id==ID_PCST?3:id==ID_PCDT?4:id==ID_TP_TEXT?5:id==ID_LANE_A?6:id==ID_LANE_B?7:-1; }
 static long gap_of(uint16_t id){ long g = id==ID_PCDT?1000 : (id==ID_PCST||id==ID_TP_TEXT)?500 : 200;
   if (!g_follow) return g; return (g_fast && g<=FOLLOW_GAP_MS) ? REACT_GAP_MS : (g<FOLLOW_GAP_MS?FOLLOW_GAP_MS:g); }
 /* reactive re-assert budget (see REACT_GAP_MS); stamps a slot when it grants, so the caller must then send */
@@ -583,7 +619,7 @@ static int take_lock(void){
 
 /* ------------------------------------------------------------------ nav-follow interlock (AA record + setting + 2D) */
 typedef struct { int ok_rec; int active; int mv; long dist, dest_m, eta_s, age; int eta_hh, eta_mm; char road[100], dest_name[100];
-                 int side, angle, disp_unit; long disp_e3; int ndest; long next_m; char dests[220], wps[220], dchg[170], dest_kind[16]; } aanav_t;
+                 int side, angle, disp_unit; long disp_e3; int ndest; long next_m; char dests[220], wps[220], dchg[170], dest_kind[16], lanes[80]; } aanav_t;
 /* "KEY":"string" with \" \\ \uXXXX unescaped to UTF-8 */
 static int jstr(const char *j, const char *key, char *out, size_t cap){
   char pat[64]; snprintf(pat,sizeof pat,"\"%s\":\"",key); const char *p=j; out[0]=0;
@@ -712,6 +748,7 @@ static void aanav_read(aanav_t *n){
     if (!jstr(j,"wps",n->wps,sizeof n->wps)) n->wps[0]=0;
     if (!jstr(j,"dchg",n->dchg,sizeof n->dchg)) n->dchg[0]=0;
     if (!jstr(j,"dest_kind",n->dest_kind,sizeof n->dest_kind)) n->dest_kind[0]=0;
+    if (!jstr(j,"lanes",n->lanes,sizeof n->lanes)) n->lanes[0]=0;
     if (!jstr(j,"road",n->road,sizeof n->road)) n->road[0]=0;
     if (!jstr(j,"dest_name",n->dest_name,sizeof n->dest_name)) n->dest_name[0]=0; }
   free(j); }
@@ -747,6 +784,7 @@ static int tx(uint16_t id, const uint8_t d[8], const char *what, int need_il){
     if (need_il && !(il.fresh && (il.inster || il.car3d))){ logf_("REFUSED id=0x%03X [%s] %s: TIMER interlock: %s%s",id,hx,what,il.inster?"":(il.fam2d?"not an Inster (CARCODE != AX) and TRY_UNTESTED is off; ":"not CARFAM 2D; "),il.why); write_status(il.why); return 4; }
     char tw[700]; snprintf(tw,sizeof tw,"%s | %s",need_il?"data fresh, 2D, moving allowed":"[exempt cancel]",il.why); snprintf(il.why,sizeof il.why,"%s",tw); }
   else if (need_il && !il.ok){ logf_("REFUSED id=0x%03X [%s] %s: NOT PARKED/DATA: %s",id,hx,what,il.why); write_status(il.why); return 4; }
+  if (id==ID_BAR && d[0]!=0xFF && !il.car3d){ logf_("REFUSED id=0x123 [%s] %s: the lane-point distance is a 3D-High (0x640) form only",hx,what); return 3; }
   if (id==ID_NAV && !memcmp(d,NAV_RESET,8) && !il.car3d){ logf_("REFUSED id=0x115 [%s] %s: the 09 reset is AppNavi's 3D-High frame (0x4CC) only",hx,what); return 3; }
   if (inster_id(id) && !il.inster && !il.car3d){ logf_("REFUSED id=0x%03X [%s] %s: Inster-only frame and ndg_canrx does not report %s",id,hx,what,il.fam2d?"CARCODE AX (a 2D car that is not an Inster; TRY_UNTESTED=1 lets its owner try)":"CARFAM 2D + CARCODE AX"); write_status(il.why); return 3; }
   rate_wait(id);
@@ -779,7 +817,52 @@ static int tx(uint16_t id, const uint8_t d[8], const char *what, int need_il){
   write_status(il.why);
   return rc==0?0:7; }
 
-/* ISO-TP text on 0x49B: SetCANTPMicomRecv([04 9B len payload..]) - the only other D-Bus call site */
+/* the ONLY SetCANTPMicomRecv call site: ay = [id_hi id_lo len payload..], built by tx_tp (0x49B/0x6E7 text) or
+   tx_lane (0x680/0x681 lanes) after their own checks. 0 ok, -1 timeout/io, -2 no D-Bus, >0 error reply */
+static int tp_wire(const uint8_t *ay, size_t n, char *err, size_t en){
+  if (dfd<0 && dbus_open(err,en)<0) return -2;
+  uint32_t s=send_call("com.lge.car.micom","/Can","com.lge.car.micom.can","SetCANTPMicomRecv",ay,n);
+  return s ? wait_reply(s,err,en,1500) : -1; }
+/* lane picture: 0x680 then 0x681 (AppNavi ~0.4 s apart), nav-follow only, 3D-High only, same FOLLOW interlock as the
+   text (the clear is exempt, like the destination-name clear) */
+static int tx_lane(const uint8_t *p, const char *what, int need_il){
+  const char *why=""; int clr=!memcmp(p,LANE_CLEAR,LANE_LEN);
+  char hx[3*24+8]=""; for (int i=0;i<24;i++) snprintf(hx+3*i,sizeof hx-3*i,"%02X ",p[i]); strcat(hx,"..");
+  if (!lane_ok(p,LANE_LEN,&why)){ logf_("REFUSED TP id=0x680 [%s] %s: %s",hx,what,why); return 8; }
+  if (!g_follow){ logf_("REFUSED TP id=0x680 %s: lane frames are nav-follow only",what); return 3; }
+  il_t il; interlock(&il); snprintf(il_last,sizeof il_last,"%s",il.why);
+  if (!il.car3d || il.fam2d){ logf_("REFUSED TP id=0x680 %s: 3D-High-only (ndg_canrx does not report an opted-in 3D-High car)",what); return 3; }
+  { aanav_t nn; char fw[400]; if (!follow_ok(&nn,fw,sizeof fw) && !(clr && !need_il)){ logf_("REFUSED TP id=0x680 [%s] %s: NAV-FOLLOW interlock: %s",hx,what,fw); write_status(fw); return 4; }
+    snprintf(il.why,sizeof il.why,"%s%s",clr&&!need_il?"[exempt clear] ":"",fw); }
+  int rc=0;
+  for (int w=0;w<2 && !rc;w++){
+    uint16_t lid = w ? ID_LANE_B : ID_LANE_A;
+    rate_wait(lid); last_id[w?7:6]=mono_ms(); last_any=last_id[w?7:6]; rate_commit();
+    uint8_t ay[3+LANE_LEN]; ay[0]=0x06; ay[1]=lid==ID_LANE_A?0x80:0x81; ay[2]=LANE_LEN; memcpy(ay+3,p,LANE_LEN);
+    if (dry){ logf_("DRYRUN would send SetCANTPMicomRecv ay=[06 %02X 51 %s] %s | follow: %s",ay[1],hx,what,il.why); continue; }
+    char err[160]=""; int r=tp_wire(ay,sizeof ay,err,sizeof err);
+    if (r==0) logf_("SENT TP id=0x%03X [%s] %s -> D-Bus method_return",lid,hx,what);
+    else { logf_("SEND-ERROR TP id=0x%03X [%s] %s -> %s",lid,hx,what,r==-2?err:r<0?"timeout/io":err); rc=7; } }
+  write_status(il.why); return rc; }
+/* AA lanes "4+1|1|5*" (shape, '*' = recommended, '+' = more arrows in a lane, '|' = next lane, left to right) -> lane
+   frame. AA shapes: 1 straight, 2/3 slight L/R, 4/5 L/R, 6/7 sharp L/R, 8/9 U-turn L/R. 0 = nothing to show. */
+static int lane_build(const char *s, uint8_t p[LANE_LEN], char *desc, size_t dn){
+  static const int A2C[10]={-1,0,2,1,4,3,6,5,7,8};
+  memset(p,0,LANE_LEN); p[0]=0xF1; desc[0]=0;
+  int lane=0, slot=0, any=0;
+  for (const char *c=s; *c; ){
+    if (*c=='|'){ lane++; slot=0; c++; if (lane>=8) return 0; continue; }
+    if (*c=='+'){ c++; continue; }
+    if (*c<'0' || *c>'9'){ c++; continue; }                       /* '?' = a lane with no arrow */
+    int v=0; while (*c>='0' && *c<='9'){ v=v*10+(*c-'0'); c++; }
+    int hl = *c=='*'; if (hl) c++;
+    if (v<1 || v>9 || slot>=3) continue;
+    p[0x13+3*lane+slot]=(uint8_t)A2C[v]; p[3+lane]|=(uint8_t)((hl?3:1)<<(2*slot)); slot++; any=1; }
+  if (!any) return 0;
+  p[1]=(uint8_t)(lane+1);
+  snprintf(desc,dn,"%d lanes '%s'",lane+1,s);
+  return 1; }
+/* ISO-TP text on 0x49B: SetCANTPMicomRecv([04 9B len payload..]) */
 static int tx_tp(const uint8_t *p, int n, const char *what, int need_il){
   const char *why=""; char hx[3*80+4]=""; for (int i=0;i<n && i<80;i++) snprintf(hx+3*i,sizeof hx-3*i,"%02X ",p[i]);
   if (!tp_ok(p,n,&why)){ logf_("REFUSED TP id=0x49B [%s] %s: %s",hx,what,why); return 8; }
@@ -793,10 +876,8 @@ static int tx_tp(const uint8_t *p, int n, const char *what, int need_il){
   uint8_t ay[3+80]; ay[0]=0x04; ay[1]=0x9B; ay[2]=(uint8_t)n; memcpy(ay+3,p,n);
   if (il.car3d){ ay[0]=0x06; ay[1]=0xE7; logf_("3D-THEORY TP 0x49B -> 0x6E7 (same payload; AppNavi canDBGen>=2; untested)"); }   /* 3D-High text ID */
   if (dry){ logf_("DRYRUN would send SetCANTPMicomRecv ay=[%02X %02X %02X %s] %s | %s: %s",ay[0],ay[1],n,hx,what,g_follow?"follow":"parked",il.why); return 0; }
-  char err[160]=""; int rc;
-  if (dfd<0 && dbus_open(err,sizeof err)<0){ logf_("SEND-ERROR TP 0x49B %s -> D-Bus: %s",what,err); return 7; }
-  uint32_t s=send_call("com.lge.car.micom","/Can","com.lge.car.micom.can","SetCANTPMicomRecv",ay,(size_t)n+3);
-  rc = s ? wait_reply(s,err,sizeof err,1500) : -1;
+  char err[160]=""; int rc=tp_wire(ay,(size_t)n+3,err,sizeof err);
+  if (rc==-2){ logf_("SEND-ERROR TP 0x49B %s -> D-Bus: %s",what,err); return 7; }
   if (rc==0) logf_("SENT TP id=0x49B [%s] %s -> D-Bus method_return | %s: %s",hx,what,g_follow?"follow":"parked",il.why);
   else logf_("SEND-ERROR TP id=0x49B [%s] %s -> %s",hx,what,rc<0?"timeout/io":err);
   write_status(il.why); return rc==0?0:7; }
@@ -992,7 +1073,8 @@ static void follow_clear(const char *why){
   tx_tp(TP_DEST_EMPTY,4,"nav-follow destination name cleared (empty F4)",0);
   if (g_rs_on) rs_frame(0,"nav-follow route state cleared (0x0C7/0x227 status 0, as AppNavi end of route)",0);
   if (g_list_on && !tx(ID_LIST,LIST_CLEAR,"nav-follow TBT list cleared (0x63E all-FF, AppNavi end of route)",0)) g_list_on=0;
-  if (g_pat_on && !tx(ID_PATTERN,PAT_CLEAR,"nav-follow junction pattern cleared (0x642 all-FF, AppNavi end of route)",0)) g_pat_on=0; }
+  if (g_pat_on && !tx(ID_PATTERN,PAT_CLEAR,"nav-follow junction pattern cleared (0x642 all-FF, AppNavi end of route)",0)) g_pat_on=0;
+  if (g_lane_on && !tx_lane(LANE_CLEAR,"nav-follow lanes cleared (F1 + 00s, end of route)",0)) g_lane_on=0; }
 static void pc_st(uint8_t d[8], int st, int cn);
 static void pc_dt(uint8_t d[8], unsigned D, unsigned T);
 /* ---- Maps -> preconditioning relay state (one per nav-follow process) */
@@ -1065,6 +1147,7 @@ static int nav_follow(int for_s){
   uint8_t l63e[8]={0};                                  /* last 0x63E TBT-list frame we sent */
   unsigned long ldw=0; unsigned ldu=0, ldt=0;           /* the arrow distance as shown (list entry 1 = exactly this) */
   int rst=0, rst_off=0; long t_rst=0;                   /* AA_TBT_LIST=1: manoeuvre passed -> list clear, then the 09 reset */
+  uint8_t llane[LANE_LEN]; memset(llane,0,sizeof llane); int lane_off=0;   /* AA_TBT_LANES=1: last lane frame sent; refused -> off */
   smooth_t sm; memset(&sm,0,sizeof sm); long t_arrow=-100000, tstat=-100000; int arrow_up=0, holdlog=0, destlog=0;
   char lsum[200]=""; int pcbusy=0;
   while (!g_stop && (for_s<=0 || mono_ms()-t0 < for_s*1000L)){
@@ -1137,6 +1220,15 @@ static int nav_follow(int for_s){
                  n.dist,arrow_up?"; after the grace":"");
         if (arrow_up) lst[0]=0;                                                      /* street re-sent when an arrow returns */
         arrow_up=0; sm.have=0; }
+      /* AA_TBT_LANES=1 (3D-High): the phone's lanes for this step from LANE_SHOW_M before the turn, as AppNavi: 0x640 bytes
+         0-1 = metres to the turn (10 m steps, as AppNavi counts its lane point down) and the lane picture 0x680/0x681 */
+      int lanes_on = setting_int("AA_TBT_LANES",0)==1 && !lane_off;
+      if (lanes_on){ il_t li; interlock(&li); if (!li.car3d || li.fam2d){ lanes_on=0; lane_off=1; logf_("nav-follow: AA_TBT_LANES=1 but this is not an opted-in 3D-High car - lanes off for this run"); } }
+      uint8_t lf[LANE_LEN]; char ld[120]=""; int lane_want=0;
+      if (lanes_on && has && n.lanes[0] && sm.h>=1 && sm.h<=LANE_SHOW_M && lane_build(n.lanes,lf,ld,sizeof ld)){
+        unsigned long lm = sm.h>=10 ? (unsigned long)(sm.h/10)*10 : (unsigned long)sm.h;
+        f123[0]=(uint8_t)((lm>>8)&0xFF); f123[1]=(uint8_t)(lm&0xFF); f123[2]=0; lane_want=1; }
+      else if (lanes_on && !has && arrow_up && g_lane_on && l123[0]!=0xFF){ memcpy(lf,llane,LANE_LEN); lane_want=1; }   /* grace hold: keep the lanes with the held arrow */
       /* AA_TBT_LIST=1: 0x642 "turn exists, no picture" before the arrow (AppNavi: ~1 s after its 09 reset, before the turn) */
       if (lmode && has && !g_pat_on && !tx(ID_PATTERN,PAT_TURN,"nav-follow junction pattern 0x642 (turn exists, no picture; as AppNavi before an arrow)",1)) g_pat_on=1;
       int changed = !showing || memcmp(f115,l115,8) || memcmp(f123,l123,8);
@@ -1153,6 +1245,13 @@ static int nav_follow(int for_s){
         if (r==4){ sleep_ms(500-(mono_ms()-cyc)); continue; }        /* interlock changed under us: next cycle decides */
         if (!r) r=tx(ID_BAR,f123,"nav-follow bar",1);
         if (!r){ memcpy(l115,f115,8); memcpy(l123,f123,8); t115=cyc; w115=wall_ms(); showing=1; sent=1; snprintf(g_state,sizeof g_state,"following: %.80s",w); } }
+      if (lane_want && showing && !memcmp(l123,f123,8) && memcmp(lf,llane,LANE_LEN)){
+        char wl[200]; snprintf(wl,sizeof wl,"nav-follow lanes %s, %lu m before the turn (AA_TBT_LANES)",ld,(unsigned long)sm.h);
+        int r=tx_lane(lf,wl,1);
+        if (!r){ memcpy(llane,lf,LANE_LEN); g_lane_on=1; }
+        else if (r==3 || r==8){ lane_off=1; logf_("nav-follow: lane frame refused (rc %d) - lanes off for this run",r); } }
+      else if (!lane_want && g_lane_on){
+        if (!tx_lane(LANE_CLEAR,"nav-follow lanes cleared (F1 + 00s; no lanes / passed / far)",1)){ g_lane_on=0; memset(llane,0,sizeof llane); } }
       /* 3D-High TBT list (0x63E, HUD experiment, AA_TBT_LIST=1), in AppNavi's shape (hud-63e-decode-20261215.md): entry 1 =
          exactly the arrow's distance as shown (metres, or T1 + whole km), entries 2/3 ff ff (AA gives only the current step),
          sent right after each 0x115 change; all-FF when the manoeuvre is passed with no next turn (then the 09 reset). */

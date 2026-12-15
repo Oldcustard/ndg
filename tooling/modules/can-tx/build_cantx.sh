@@ -27,9 +27,13 @@ nm -u "$T/c.o" | grep -qwE 'ioctl|sendto|sendmsg|bind' && { echo "  FAIL: ioctl/
 M=$(grep -o 'send_call("[^"]*","[^"]*","[^"]*","[^"]*"' "$HERE/ndg_cantx.c" | sort -u); echo "$M" | sed 's/^/  D-Bus call site: /'
 [ "$(echo "$M" | wc -l)" = 3 ] && echo "$M" | grep -q '"com.lge.car.micom","/Can","com.lge.car.micom.can","SetCANMicomRecv"' && echo "$M" | grep -q '"Hello"' \
   && echo "$M" | grep -q '"com.lge.car.micom","/Can","com.lge.car.micom.can","SetCANTPMicomRecv"' \
-  && echo "  PASS: only Hello + com.lge.car.micom /Can SetCANMicomRecv + SetCANTPMicomRecv (0x49B text only)" || { echo "  FAIL: unexpected D-Bus call sites"; exit 1; }
+  && echo "  PASS: only Hello + com.lge.car.micom /Can SetCANMicomRecv + SetCANTPMicomRecv (0x49B text + 0x680/0x681 lanes only)" || { echo "  FAIL: unexpected D-Bus call sites"; exit 1; }
 [ "$(grep -c 'SetCANTPMicomRecv",ay' "$HERE/ndg_cantx.c")" = 1 ] && grep -q 'ay\[0\]=0x04; ay\[1\]=0x9B;' "$HERE/ndg_cantx.c" \
-  && echo "  PASS: the single TP call site hard-codes ID 0x49B" || { echo "  FAIL: TP call site"; exit 1; }
+  && [ "$(grep -c "tp_wire(" "$HERE/ndg_cantx.c")" = 3 ] && grep -q "ay\[0\]=0x06; ay\[1\]=lid==ID_LANE_A?0x80:0x81;" "$HERE/ndg_cantx.c" \
+  && grep -q "^#define ID_LANE_A 0x680$" "$HERE/ndg_cantx.c" && grep -q "^#define ID_LANE_B 0x681$" "$HERE/ndg_cantx.c" \
+  && grep -q "if (!g_follow){ logf_(\"REFUSED TP id=0x680 %s: lane frames are nav-follow only" "$HERE/ndg_cantx.c" && grep -q "if (!il.car3d || il.fam2d){ logf_(\"REFUSED TP id=0x680" "$HERE/ndg_cantx.c" \
+  && grep -q "if (!lane_ok(p,LANE_LEN,&why))" "$HERE/ndg_cantx.c" \
+  && echo "  PASS: one TP call site (tp_wire), used by tx_tp (ID 0x49B/0x6E7 text) and tx_lane (0x680/0x681 lanes: nav-follow + 3D-High only, lane_ok shape)" || { echo "  FAIL: TP call site"; exit 1; }
 grep -n 'ALLOWED_IDS\[\] *=' "$HERE/ndg_cantx.c" | sed 's/^/  allowlist: /'
 grep -q '^static const uint16_t ALLOWED_IDS\[\] = { 0x4E8, 0x4CC, 0x63E, 0x642, 0x115, 0x123, 0x1E7, 0x227, 0x558 };$' "$HERE/ndg_cantx.c" && [ "$(grep -c 'ALLOWED_IDS\[\] *=' "$HERE/ndg_cantx.c")" = 1 ] \
   && echo " PASS: allowlist is exactly {0x4E8,0x4CC,0x63E,0x642,0x115,0x123,0x1E7,0x227,0x558} + TP 0x49B (0x63E TBT list + 0x642 junction pattern = 3D-High HUD experiment)" || { echo " FAIL: allowlist differs from the approved set"; exit 1; }
